@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+
+# Local environment / secrets
+.env
+.env.*
+
+# Editor
+.vscode/
