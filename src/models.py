@@ -35,6 +35,12 @@ class Agent:
 
 
 @dataclass(frozen=True)
+class AgentResponse:
+    agent: Agent
+    text: str
+
+
+@dataclass(frozen=True)
 class ExecutionEvent:
     run_id: str
     status: str
@@ -55,6 +61,7 @@ class ExecutionResult:
     agents: tuple[Agent, ...] = ()
     failed_stage: str | None = None
     error_info: str | None = None
+    agent_response: AgentResponse | None = None
 
 
 @dataclass(frozen=True)
@@ -63,3 +70,4 @@ class ObserverData:
     stimulus: Stimulus | None = None
     purpose_ids: tuple[str, ...] = ()
     agents: tuple[Agent, ...] = field(default_factory=tuple)
+    agent_response: AgentResponse | None = None

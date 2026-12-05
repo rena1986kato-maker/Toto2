@@ -4,7 +4,7 @@ import queue
 import sqlite3
 from pathlib import Path
 
-from models import Agent, ExecutionEvent, ObserverData, Stimulus
+from models import Agent, AgentResponse, ExecutionEvent, ObserverData, Stimulus
 
 
 class Observer:
@@ -13,7 +13,12 @@ class Observer:
         self.output_queue = output_queue
         self.history: list[ExecutionEvent] = []
 
-    def publish(self, event: ExecutionEvent, purpose_ids: tuple[str, ...] = ()) -> ObserverData:
+    def publish(
+        self,
+        event: ExecutionEvent,
+        purpose_ids: tuple[str, ...] = (),
+        agent_response: AgentResponse | None = None,
+    ) -> ObserverData:
         self.history.append(event)
         stimulus = None
         agents: tuple[Agent, ...] = ()
@@ -35,6 +40,6 @@ class Observer:
                     agents = tuple(Agent(*agent_row) for agent_row in agent_rows)
             finally:
                 connection.close()
-        display_data = ObserverData(event, stimulus, purpose_ids, agents)
+        display_data = ObserverData(event, stimulus, purpose_ids, agents, agent_response)
         self.output_queue.put(display_data)
         return display_data

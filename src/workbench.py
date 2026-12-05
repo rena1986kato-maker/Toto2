@@ -8,7 +8,7 @@ from pathlib import Path
 from tkinter import ttk
 
 from experiment_controller import ExperimentController
-from models import ExecutionEvent, ObserverData
+from models import AgentResponse, ExecutionEvent, ObserverData, Stimulus
 
 
 BG = "#071a33"
@@ -24,7 +24,7 @@ BLUE = "#1679e8"
 GREEN = "#15966d"
 ERROR = "#bd3e5b"
 
-STEPS = ("刺激受付", "Purpose選択", "Agent生成", "完了")
+STEPS = ("刺激受付", "Purpose選択", "Agent生成", "Agent応答", "完了")
 STATE_LABELS = {
     "受付": "受付",
     "処理中": "実行中",
@@ -36,6 +36,7 @@ STAGE_LABELS = {
     "Stimulus": "刺激受付",
     "Purpose": "Purpose選択",
     "Agent": "Agent生成",
+    "Agent応答": "Agent応答",
     "完了": "完了",
     "Purpose Catalog": "Purpose準備",
 }
@@ -320,12 +321,14 @@ class Workbench:
                 complete = True
                 current = len(STEPS) - 1
             elif event.status == "失敗":
-                failed_at = {"受付": 0, "Stimulus": 0, "Purpose": 1, "Agent": 2}.get(event.stage, 0)
+                failed_at = {
+                    "受付": 0, "Stimulus": 0, "Purpose": 1, "Agent": 2, "Agent応答": 3
+                }.get(event.stage, 0)
                 current = failed_at
             elif event.status == "受付":
                 current = 0
             elif event.status == "処理中":
-                current = {"Stimulus": 0, "Purpose": 1, "Agent": 2}.get(event.stage, 0)
+                current = {"Stimulus": 0, "Purpose": 1, "Agent": 2, "Agent応答": 3}.get(event.stage, 0)
 
         node_y = 25
         for index in range(len(STEPS) - 1):
@@ -378,6 +381,15 @@ class Workbench:
             asset_name = available[0] if available else random.choice(asset_names)
             self._agent_assets[agent.display_id] = asset_name
             used.add(asset_name)
+
+    @staticmethod
+    def _format_conversation(stimulus: Stimulus, agent_response: AgentResponse | None) -> str:
+        if agent_response is None:
+            return f"今回の刺激: {stimulus.content}"
+        return (
+            f"ユーザー：\n「{stimulus.content}」\n\n"
+            f"Agent：\n「{agent_response.text}」"
+        )
 
     def _redraw_agents(self) -> None:
         data = getattr(self, "_last_data", None)
@@ -496,9 +508,10 @@ class Workbench:
                 "選択Purpose: " + (" / ".join(purpose_ids) if purpose_ids else "—")
             )
             self.summary_agents_var.set(f"生成Agent数: {len(data.agents)}")
-            self.summary_content_var.set(
-                f"今回の刺激: {stimulus.content if stimulus else self._current_submission}"
-            )
+            if stimulus:
+                self.summary_content_var.set(self._format_conversation(stimulus, data.agent_response))
+            else:
+                self.summary_content_var.set(f"今回の刺激: {self._current_submission}")
             self.stimulus_var.set(f"Stimulus ID  ·  {stimulus.display_id if stimulus else (event.stimulus_id or '—')}")
             self.purposes_var.set("選択Purpose ID  ·  " + (" / ".join(purpose_ids) if purpose_ids else "—"))
             self.count_var.set(f"生成Agent数  ·  {len(data.agents)}")

@@ -15,12 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_manager import AgentManager
+from agent_responder import AgentResponder, AgentResponseError
 from experiment_controller import ExperimentController
-from models import Agent
+from models import Agent, Purpose, Stimulus
 from purpose_catalog_loader import PurposeCatalogError, load_purpose_catalog
 from purpose_selector import PurposeSelectionError, PurposeSelector
 from sqlite_store import SQLiteStore
 from stimulus_manager import StimulusManager
+from workbench import Workbench
 
 
 PURPOSES = [
@@ -50,6 +52,10 @@ class PhaseOneTests(unittest.TestCase):
     @staticmethod
     def llm_response(purpose_ids):
         response_text = json.dumps({"purpose_ids": purpose_ids})
+        return PhaseOneTests.ollama_response(response_text)
+
+    @staticmethod
+    def ollama_response(response_text):
         return io.BytesIO(json.dumps({"response": response_text}).encode("utf-8"))
 
     def test_catalog_validation_and_duplicates(self):
@@ -82,21 +88,23 @@ class PhaseOneTests(unittest.TestCase):
             self.assertIn("探索する", prompt)
             self.assertIn("知らないことを知りたい、調べたい", prompt)
             self.assertNotIn("P000", prompt)
-            return self.llm_response(["P001", "P003", "P005"])
+            self.assertIn("1件だけ", prompt)
+            return self.llm_response(["P001"])
 
         with patch("purpose_selector.urllib.request.urlopen", side_effect=fake_urlopen):
             selected = PurposeSelector(self.db_path).select(stimulus)
-        self.assertEqual(selected, ("P001", "P003", "P005"))
+        self.assertEqual(selected, ("P001",))
 
     def test_selector_rejects_invalid_llm_outputs_without_repair(self):
         stimulus = StimulusManager(self.store).register("テスト")
         invalid_responses = (
             ("not-json", "valid JSON"),
             (json.dumps({"other": []}), "purpose_ids"),
-            (json.dumps({"purpose_ids": ["P001", "P002"]}), "exactly 3"),
-            (json.dumps({"purpose_ids": ["P001", "P002", "P006"]}), "outside"),
-            (json.dumps({"purpose_ids": ["P001", "P001", "P003"]}), "duplicate"),
-            (json.dumps({"purpose_ids": ["P001", "P003", "P005"], "reason": "extra"}), "only"),
+            (json.dumps({"purpose_ids": []}), "exactly 1"),
+            (json.dumps({"purpose_ids": ["P001", "P002"]}), "exactly 1"),
+            (json.dumps({"purpose_ids": ["P006"]}), "outside"),
+            (json.dumps({"purpose_ids": ["P001", "P001"]}), "exactly 1"),
+            (json.dumps({"purpose_ids": ["P001"], "reason": "extra"}), "only"),
         )
         selector = PurposeSelector(self.db_path)
         for response_text, expected_error in invalid_responses:
@@ -105,6 +113,41 @@ class PhaseOneTests(unittest.TestCase):
                 with patch("purpose_selector.urllib.request.urlopen", return_value=body) as request:
                     with self.assertRaisesRegex(PurposeSelectionError, expected_error):
                         selector.select(stimulus)
+                    request.assert_called_once()
+
+    def test_agent_responder_sends_stimulus_and_purpose_and_returns_text(self):
+        stimulus = Stimulus(12, "今日は何をしようか迷っている", "2026-01-01T00:00:00Z")
+        agent = Agent(34, "P001", stimulus.stimulus_id, "2026-01-01T00:00:00Z")
+        purpose = Purpose("P001", "探索する", "知らないことを知りたい、調べたい")
+        expected_text = "まずは、興味のあることを探してみよう。"
+
+        def fake_urlopen(request, timeout):
+                    payload = json.loads(request.data.decode("utf-8"))
+                    self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/generate")
+                    self.assertEqual(timeout, 120)
+                    self.assertEqual(payload["model"], "qwen3.5:4b")
+                    self.assertFalse(payload["stream"])
+                    self.assertFalse(payload["think"])
+                    self.assertNotIn("format", payload)
+                    prompt = payload["prompt"]
+                    for value in (stimulus.content, agent.purpose_id, purpose.name, purpose.description):
+                        self.assertIn(value, prompt)
+                    return self.ollama_response(expected_text)
+
+        with patch("agent_responder.urllib.request.urlopen", side_effect=fake_urlopen):
+                    result = AgentResponder().respond(stimulus, agent, purpose)
+        self.assertEqual(result.agent, agent)
+        self.assertEqual(result.text, expected_text)
+
+    def test_agent_responder_surfaces_ollama_connection_failure(self):
+        stimulus = Stimulus(1, "刺激", "2026-01-01T00:00:00Z")
+        agent = Agent(1, "P001", 1, "2026-01-01T00:00:00Z")
+        purpose = Purpose("P001", "探索する", "調べる")
+        with patch(
+                    "agent_responder.urllib.request.urlopen", side_effect=URLError("connection refused")
+        ) as request:
+                    with self.assertRaisesRegex(AgentResponseError, "Could not connect to Ollama"):
+                        AgentResponder().respond(stimulus, agent, purpose)
                     request.assert_called_once()
 
     def test_selector_surfaces_ollama_connection_failure(self):
@@ -167,16 +210,34 @@ class PhaseOneTests(unittest.TestCase):
     def test_end_to_end_and_p000_fallback(self):
         controller = ExperimentController(self.root, self.root / "normal.sqlite3")
         controller.prepare_experiment()
+
+        def fake_urlopen(request, timeout):
+            payload = json.loads(request.data.decode("utf-8"))
+            if payload.get("format") == "json":
+                return self.llm_response(["P001"])
+            return self.ollama_response("まずは興味のあることを考えてみよう。")
+
         with patch(
             "purpose_selector.urllib.request.urlopen",
-            return_value=self.llm_response(["P001", "P003", "P005"]),
+            side_effect=fake_urlopen,
         ):
             result = controller.run_experiment(" 今日は試験です\n")
         self.assertTrue(result.success, result.error_info)
-        self.assertEqual(len(result.purpose_ids), 3)
-        self.assertEqual(result.purpose_ids, ("P001", "P003", "P005"))
-        self.assertEqual(len(result.agents), 3)
+        self.assertEqual(len(result.purpose_ids), 1)
+        self.assertEqual(result.purpose_ids, ("P001",))
+        self.assertEqual(len(result.agents), 1)
+        self.assertEqual(result.agent_response.agent, result.agents[0])
+        self.assertEqual(result.agent_response.text, "まずは興味のあることを考えてみよう。")
         self.assertEqual(result.stimulus.content, " 今日は試験です\n")
+        display_data = []
+        while not controller.display_queue.empty():
+            display_data.append(controller.display_queue.get_nowait())
+        final_data = display_data[-1]
+        self.assertEqual(final_data.agent_response, result.agent_response)
+        self.assertEqual(
+            Workbench._format_conversation(result.stimulus, final_data.agent_response),
+            "ユーザー：\n「 今日は試験です\n」\n\nAgent：\n「まずは興味のあることを考えてみよう。」",
+        )
 
         fallback_path = self.root / "fallback.sqlite3"
         store = SQLiteStore(fallback_path)
@@ -192,7 +253,11 @@ class PhaseOneTests(unittest.TestCase):
         results = []
         with patch(
             "purpose_selector.urllib.request.urlopen",
-            return_value=self.llm_response(["P001", "P003", "P005"]),
+            side_effect=lambda request, timeout: (
+                self.llm_response(["P001"])
+                if json.loads(request.data.decode("utf-8")).get("format") == "json"
+                else self.ollama_response("応答です")
+            ),
         ):
             worker = threading.Thread(target=lambda: results.append(controller.run_experiment("queue test")))
             worker.start()
@@ -239,6 +304,36 @@ class PhaseOneTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM agent").fetchone()[0], 0)
         finally:
             connection.close()
+
+    def test_agent_response_failure_records_stage_and_keeps_saved_agent(self):
+        controller = ExperimentController(self.root, self.root / "response_failure.sqlite3")
+        controller.prepare_experiment()
+        controller.selector.select = lambda _stimulus: ("P001",)
+        with patch.object(
+            controller.agent_responder,
+            "respond",
+            side_effect=AgentResponseError("Could not connect to Ollama API: connection refused"),
+        ):
+            result = controller.run_experiment("response failure")
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.failed_stage, "Agent応答")
+        self.assertIn("AgentResponseError", result.error_info)
+        self.assertIsNone(result.agent_response)
+        connection = sqlite3.connect(controller.database_path)
+        try:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM stimulus").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM agent").fetchone()[0], 1)
+        finally:
+            connection.close()
+        failure_data = None
+        while not controller.display_queue.empty():
+            data = controller.display_queue.get_nowait()
+            if data.event.status == "失敗":
+                failure_data = data
+        self.assertIsNotNone(failure_data)
+        self.assertEqual(failure_data.event.stage, "Agent応答")
+        self.assertIn("connection refused", failure_data.event.error_info)
 
 
 if __name__ == "__main__":

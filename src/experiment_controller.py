@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_manager import AgentManager
-from models import ExecutionEvent, ExecutionResult
+from agent_responder import AgentResponder
+from models import AgentResponse, ExecutionEvent, ExecutionResult, Purpose
 from observer import Observer
 from purpose_catalog_loader import register_purpose_catalog
 from purpose_selector import PurposeSelector
@@ -27,16 +28,19 @@ class ExperimentController:
         self.stimulus_manager = StimulusManager(self.store)
         self.selector = PurposeSelector(self.database_path)
         self.agent_manager = AgentManager(self.database_path, self.store)
+        self.agent_responder = AgentResponder()
         self.display_queue: queue.Queue = queue.Queue()
         self.observer = Observer(self.database_path, self.display_queue)
         self._prepared = False
+        self._purposes: dict[str, Purpose] = {}
         self._run_number = 0
         self._run_lock = threading.Lock()
 
     def prepare_experiment(self) -> None:
         if self._prepared:
             return
-        register_purpose_catalog(self.purpose_path, self.store)
+        purposes = register_purpose_catalog(self.purpose_path, self.store)
+        self._purposes = {purpose.purpose_id: purpose for purpose in purposes}
         self._prepared = True
 
     def _notify(
@@ -48,6 +52,7 @@ class ExperimentController:
         stimulus_db_id: int | None = None,
         purpose_ids: tuple[str, ...] = (),
         error_info: str | None = None,
+        agent_response: AgentResponse | None = None,
     ) -> None:
         display_stimulus_id = f"S{stimulus_db_id:04d}" if stimulus_db_id is not None else None
         event = ExecutionEvent(
@@ -60,7 +65,7 @@ class ExperimentController:
             stimulus_db_id=stimulus_db_id,
             error_info=error_info,
         )
-        self.observer.publish(event, purpose_ids)
+        self.observer.publish(event, purpose_ids, agent_response)
 
     def run_experiment(self, content: str) -> ExecutionResult:
         if not self._prepared:
@@ -72,6 +77,7 @@ class ExperimentController:
         stimulus = None
         purpose_ids: tuple[str, ...] = ()
         agents = ()
+        agent_response = None
         stage = "受付"
         try:
             self._notify(run_id, "受付", stage, "刺激を受け付けました")
@@ -84,8 +90,23 @@ class ExperimentController:
             stage = "Agent"
             self._notify(run_id, "処理中", stage, "Agentを生成しています", stimulus.stimulus_id, purpose_ids)
             agents = self.agent_manager.create_agents(stimulus.stimulus_id, purpose_ids)
-            result = ExecutionResult(run_id, True, stimulus, purpose_ids, agents)
-            self._notify(run_id, "完了", "完了", "実験が完了しました", stimulus.stimulus_id, purpose_ids)
+            stage = "Agent応答"
+            self._notify(run_id, "処理中", stage, "AgentがStimulusに応答しています", stimulus.stimulus_id, purpose_ids)
+            agent = agents[0]
+            purpose = self._purposes[agent.purpose_id]
+            agent_response = self.agent_responder.respond(stimulus, agent, purpose)
+            result = ExecutionResult(
+                run_id, True, stimulus, purpose_ids, agents, agent_response=agent_response
+            )
+            self._notify(
+                run_id,
+                "完了",
+                "完了",
+                "実験が完了しました",
+                stimulus.stimulus_id,
+                purpose_ids,
+                agent_response=agent_response,
+            )
             return result
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
@@ -97,9 +118,17 @@ class ExperimentController:
                 stimulus.stimulus_id if stimulus else None,
                 purpose_ids,
                 message,
+                agent_response,
             )
             return ExecutionResult(
-                run_id, False, stimulus, purpose_ids, agents, failed_stage=stage, error_info=message
+                run_id,
+                False,
+                stimulus,
+                purpose_ids,
+                agents,
+                agent_response=agent_response,
+                failed_stage=stage,
+                error_info=message,
             )
         finally:
             self._run_lock.release()
