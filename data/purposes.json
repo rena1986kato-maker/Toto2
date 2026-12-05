@@ -1,0 +1,32 @@
+[
+  {
+    "purpose_id": "P000",
+    "name": "分からないことを整理する",
+    "description": "分からないことを整理する"
+  },
+  {
+    "purpose_id": "P001",
+    "name": "探索する",
+    "description": "知らないことを知りたい、調べたい"
+  },
+  {
+    "purpose_id": "P002",
+    "name": "休息する",
+    "description": "休みたい、負担を減らしたい"
+  },
+  {
+    "purpose_id": "P003",
+    "name": "誰かと過ごす",
+    "description": "他者と関わりたい、交流したい"
+  },
+  {
+    "purpose_id": "P004",
+    "name": "現実的に考える",
+    "description": "制約や実現性を確認したい"
+  },
+  {
+    "purpose_id": "P005",
+    "name": "行動を決める",
+    "description": "次に何をするか決めたい"
+  }
+]
