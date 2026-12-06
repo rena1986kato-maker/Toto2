@@ -18,6 +18,8 @@ class Observer:
         event: ExecutionEvent,
         purpose_ids: tuple[str, ...] = (),
         agent_response: AgentResponse | None = None,
+        conversation_id: str | None = None,
+        turn_id: int | None = None,
     ) -> ObserverData:
         self.history.append(event)
         stimulus = None
@@ -40,6 +42,8 @@ class Observer:
                     agents = tuple(Agent(*agent_row) for agent_row in agent_rows)
             finally:
                 connection.close()
-        display_data = ObserverData(event, stimulus, purpose_ids, agents, agent_response)
+        display_data = ObserverData(
+            event, stimulus, purpose_ids, agents, agent_response, conversation_id, turn_id
+        )
         self.output_queue.put(display_data)
         return display_data

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from agent_manager import AgentManager
 from agent_responder import AgentResponder
+from conversation_manager import ConversationManager
 from models import AgentResponse, ExecutionEvent, ExecutionResult, Purpose
 from observer import Observer
 from purpose_catalog_loader import register_purpose_catalog
@@ -29,6 +30,7 @@ class ExperimentController:
         self.selector = PurposeSelector(self.database_path)
         self.agent_manager = AgentManager(self.database_path, self.store)
         self.agent_responder = AgentResponder()
+        self.conversation_manager = ConversationManager(self.database_path, self.store)
         self.display_queue: queue.Queue = queue.Queue()
         self.observer = Observer(self.database_path, self.display_queue)
         self._prepared = False
@@ -53,6 +55,8 @@ class ExperimentController:
         purpose_ids: tuple[str, ...] = (),
         error_info: str | None = None,
         agent_response: AgentResponse | None = None,
+        conversation_id: str | None = None,
+        turn_id: int | None = None,
     ) -> None:
         display_stimulus_id = f"S{stimulus_db_id:04d}" if stimulus_db_id is not None else None
         event = ExecutionEvent(
@@ -64,8 +68,10 @@ class ExperimentController:
             stimulus_id=display_stimulus_id,
             stimulus_db_id=stimulus_db_id,
             error_info=error_info,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
         )
-        self.observer.publish(event, purpose_ids, agent_response)
+        self.observer.publish(event, purpose_ids, agent_response, conversation_id, turn_id)
 
     def run_experiment(self, content: str) -> ExecutionResult:
         if not self._prepared:
@@ -129,6 +135,170 @@ class ExperimentController:
                 agent_response=agent_response,
                 failed_stage=stage,
                 error_info=message,
+            )
+        finally:
+            self._run_lock.release()
+
+    def run_conversation_turn(
+        self,
+        content: str,
+        ai_mode_id: str,
+        conversation_id: str | None = None,
+    ) -> ExecutionResult:
+        if not self._prepared:
+            raise RuntimeError("Experiment preparation has not succeeded")
+        if ai_mode_id not in AgentResponder.MODES:
+            raise ValueError(f"Unknown AI mode: {ai_mode_id}")
+        if not content.strip():
+            raise ValueError("Stimulus must not be empty or whitespace-only")
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("Another stimulus is already being processed")
+
+        self._run_number += 1
+        run_id = f"RUN-{self._run_number:04d}"
+        purpose_ids = (AgentResponder.PURPOSE_ID,)
+        stimulus = None
+        agents = ()
+        agent_response = None
+        current_conversation_id = conversation_id
+        turn_id = None
+        truncated_turns = 0
+        stage = "Conversation"
+        try:
+            if current_conversation_id is None:
+                conversation = self.conversation_manager.create_conversation()
+                current_conversation_id = conversation.conversation_id
+            else:
+                self.conversation_manager.get_conversation(current_conversation_id)
+
+            stage = "Stimulus"
+            turn_id, turn_number, stimulus = self.store.start_conversation_turn(
+                current_conversation_id,
+                ai_mode_id,
+                AgentResponder.MODE_PROMPT_IDS[ai_mode_id],
+                AgentResponder.PURPOSE_ID,
+                content,
+                _utc_now(),
+            )
+            self._notify(
+                run_id,
+                "処理中",
+                stage,
+                f"Stimulusと処理中Turnを保存しました（Turn {turn_number}）",
+                stimulus.stimulus_id,
+                purpose_ids,
+                conversation_id=current_conversation_id,
+                turn_id=turn_id,
+            )
+
+            stage = "Agent"
+            self._notify(
+                run_id,
+                "処理中",
+                stage,
+                "固定Purpose P000のAgentを生成しています",
+                stimulus.stimulus_id,
+                purpose_ids,
+                conversation_id=current_conversation_id,
+                turn_id=turn_id,
+            )
+            agents = self.agent_manager.create_agents(stimulus.stimulus_id, purpose_ids)
+
+            stage = "Agent応答"
+            history = self.conversation_manager.get_llm_history(
+                current_conversation_id,
+                AgentResponder.HISTORY_TURN_LIMIT,
+            )
+            purpose = self._purposes[AgentResponder.PURPOSE_ID]
+            selected_history, truncated_turns = self.agent_responder.select_shared_history(
+                stimulus, purpose, history
+            )
+            self.store.update_turn_context(turn_id, truncated_turns)
+            self._notify(
+                run_id,
+                "処理中",
+                stage,
+                (
+                    f"古い完了済み履歴{truncated_turns}ターンを今回のLLM入力から除外しました"
+                    if truncated_turns
+                    else "AgentがStimulusに応答しています"
+                ),
+                stimulus.stimulus_id,
+                purpose_ids,
+                conversation_id=current_conversation_id,
+                turn_id=turn_id,
+            )
+            agent_response, _ = self.agent_responder.respond_for_mode(
+                stimulus,
+                agents[0],
+                purpose,
+                selected_history,
+                ai_mode_id,
+                truncated_turns,
+            )
+            self.store.complete_conversation_turn(
+                turn_id,
+                agents[0],
+                agent_response.text,
+                _utc_now(),
+            )
+            result = ExecutionResult(
+                run_id,
+                True,
+                stimulus,
+                purpose_ids,
+                agents,
+                agent_response=agent_response,
+                conversation_id=current_conversation_id,
+                turn_id=turn_id,
+                context_truncated_turns=truncated_turns,
+            )
+            self._notify(
+                run_id,
+                "完了",
+                "完了",
+                "会話ターンが完了しました",
+                stimulus.stimulus_id,
+                purpose_ids,
+                agent_response=agent_response,
+                conversation_id=current_conversation_id,
+                turn_id=turn_id,
+            )
+            return result
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            if turn_id is not None:
+                try:
+                    self.store.fail_conversation_turn(turn_id, stage, message, _utc_now())
+                except Exception as persistence_error:
+                    message += (
+                        f"; failed to persist turn failure: "
+                        f"{type(persistence_error).__name__}: {persistence_error}"
+                    )
+            self._notify(
+                run_id,
+                "失敗",
+                stage,
+                f"{stage}の処理に失敗しました",
+                stimulus.stimulus_id if stimulus else None,
+                purpose_ids,
+                message,
+                agent_response,
+                current_conversation_id,
+                turn_id,
+            )
+            return ExecutionResult(
+                run_id,
+                False,
+                stimulus,
+                purpose_ids,
+                agents,
+                failed_stage=stage,
+                error_info=message,
+                agent_response=agent_response,
+                conversation_id=current_conversation_id,
+                turn_id=turn_id,
+                context_truncated_turns=truncated_turns,
             )
         finally:
             self._run_lock.release()

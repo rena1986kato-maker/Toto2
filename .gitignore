@@ -11,3 +11,6 @@ __pycache__/
 
 # Editor
 .vscode/
+
+# Persistent local conversation data
+experiments/toto2.sqlite3*
