@@ -23,7 +23,11 @@ Then open `http://<this-PC's-local-IP>:8765/` on the other device. The server ha
 
 The browser Workbench stores conversations in `experiments\toto2.sqlite3`. Its schema is migrated on startup; existing `experiment_*.sqlite3` files are not migrated or overwritten. Conversations can be selected to resume, and the page shows the latest ten turns. The LLM receives at most the latest ten completed turns in chronological order. If its configured context budget requires older turns to be omitted, the page reports that; the saved history is retained.
 
+SQLite data confirmation logs are written as UTF-8 JSON Lines to `logs\sqlite\sqlite_YYYY-MM-DD.log` (UTC date). They contain actual returned or changed row values, including unmasked Stimulus and Agent response text. The current and previous 29 UTC-date files are retained; older matching log files are removed at startup and when a log write first occurs on a new UTC date. Logs are local, unencrypted, sensitive files and are excluded from Git. If a log write fails, the database operation continues and the failure is reported in the server console; the corresponding data-log entry may be missing.
+
 Choose **会話重視** for a single-call conversational response or **熟考重視** for a two-call analysis-and-answer flow. Both modes currently use fixed Purpose `P000`; mode-specific prompt IDs define response policy, while existing `P001`–`P005` Purpose meanings are unchanged. Purpose selection is not run in this conversation flow.
+
+Deep Thinking asks Ollama for a concise analysis summary (about 300 Japanese characters) and caps that first call at 768 generated tokens. When Ollama provides `eval_count`, it is used to check the analysis output budget; a conservative text estimate is used only if that metadata is absent. If the generation reaches its output limit, the turn still fails explicitly rather than using a potentially incomplete summary.
 
 The Ollama settings are read from:
 

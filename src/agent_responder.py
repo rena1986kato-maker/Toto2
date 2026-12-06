@@ -17,6 +17,7 @@ class AgentResponder:
     HISTORY_TURN_LIMIT = 10
     FINAL_RESPONSE_RESERVE = 512
     ANALYSIS_RESPONSE_RESERVE = 1024
+    ANALYSIS_MAX_OUTPUT_TOKENS = 768
     PURPOSE_ID = "P000"
     MODES = ("conversation", "deep_thinking")
     MODE_PROMPT_IDS = {
@@ -112,9 +113,10 @@ class AgentResponder:
             f"固定Purpose ({purpose.purpose_id}): {purpose.name}\n{purpose.description}\n"
             "同じConversationの完了済み履歴（古い順）:\n"
             f"{cls._history_text(history)}\n今回のStimulus:\n{stimulus.content}\n"
-            "回答用の要点を、意図・背景、前提と仮説、複数の観点、論点や矛盾、"
-            "根拠と推論の区別、未確認事項の短い項目で整理してください。"
-            "利用者向けの完成した返答は作らず、簡潔にまとめてください。"
+            "回答用の要点だけを、意図・背景、前提と仮説、複数の観点、論点や矛盾、"
+            "根拠と推論の区別、未確認事項の観点から整理してください。"
+            "各観点は短い一項目とし、全体で300字程度までにしてください。"
+            "重複や長い説明は避け、利用者向けの完成した返答は作らないでください。"
         )
 
     @classmethod
@@ -188,10 +190,16 @@ class AgentResponder:
                 self._conversation_prompt(stimulus, purpose, history)
             )
         else:
-            analysis = self._request_llm(
-                self._deep_analysis_prompt(stimulus, purpose, history)
+            analysis, analysis_token_count = self._request_llm_with_metadata(
+                self._deep_analysis_prompt(stimulus, purpose, history),
+                num_predict=self.ANALYSIS_MAX_OUTPUT_TOKENS,
             )
-            if self._estimate_tokens(analysis) > self.ANALYSIS_RESPONSE_RESERVE:
+            measured_analysis_tokens = (
+                analysis_token_count
+                if analysis_token_count is not None
+                else self._estimate_tokens(analysis)
+            )
+            if measured_analysis_tokens > self.ANALYSIS_RESPONSE_RESERVE:
                 raise AgentResponseError(
                     "Deep Thinking analysis exceeded its reserved context budget; "
                     "the turn was stopped before final response generation"
@@ -202,13 +210,25 @@ class AgentResponder:
         return AgentResponse(agent, response_text), truncated_turns
 
     def _request_llm(self, prompt: str) -> str:
+        response_text, _ = self._request_llm_with_metadata(prompt)
+        return response_text
+
+    def _request_llm_with_metadata(
+        self,
+        prompt: str,
+        *,
+        num_predict: int | None = None,
+    ) -> tuple[str, int | None]:
+        payload = {
+            "model": self.model,
+            "prompt": prompt,
+            "stream": False,
+            "think": False,
+        }
+        if num_predict is not None:
+            payload["options"] = {"num_predict": num_predict}
         payload = json.dumps(
-            {
-                "model": self.model,
-                "prompt": prompt,
-                "stream": False,
-                "think": False,
-            },
+            payload,
             ensure_ascii=False,
         ).encode("utf-8")
         request = urllib.request.Request(
@@ -240,4 +260,7 @@ class AgentResponder:
             raise AgentResponseError(
                 "Ollama used the full configured context window; refusing a possibly truncated prompt"
             )
-        return envelope["response"]
+        eval_count = envelope.get("eval_count")
+        if isinstance(eval_count, bool) or not isinstance(eval_count, int) or eval_count < 0:
+            eval_count = None
+        return envelope["response"], eval_count

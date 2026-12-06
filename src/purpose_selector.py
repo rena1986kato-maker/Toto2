@@ -1,13 +1,13 @@
 """LLM-based Purpose selection for Phase 1."""
 
 import json
-import sqlite3
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 from models import Stimulus
 from settings import OLLAMA_BASE_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT_SECONDS
+from sqlite_store import SQLiteStore
 
 
 class PurposeSelectionError(RuntimeError):
@@ -20,27 +20,29 @@ class PurposeSelector:
 
     def __init__(
         self,
-        database_path: Path | str,
+        database_path: Path | str | SQLiteStore,
         api_base_url: str | None = None,
         model: str | None = None,
         timeout_seconds: float | None = None,
     ):
-        self.database_path = Path(database_path)
+        self.store = (
+            database_path
+            if isinstance(database_path, SQLiteStore)
+            else SQLiteStore(database_path)
+        )
+        self.database_path = self.store.database_path
         self.api_base_url = (api_base_url or OLLAMA_BASE_URL).rstrip("/")
         self.model = model or OLLAMA_MODEL
         self.timeout_seconds = timeout_seconds if timeout_seconds is not None else OLLAMA_TIMEOUT_SECONDS
 
     def _load_selectable_purposes(self) -> tuple[dict[str, str], ...]:
         placeholders = ",".join("?" for _ in self.SELECTABLE_PURPOSE_IDS)
-        connection = sqlite3.connect(self.database_path, timeout=5)
-        try:
-            rows = connection.execute(
-                f"SELECT purpose_id, name, description FROM purpose "
-                f"WHERE purpose_id IN ({placeholders}) ORDER BY purpose_id",
-                self.SELECTABLE_PURPOSE_IDS,
-            ).fetchall()
-        finally:
-            connection.close()
+        rows = self.store.select(
+            f"SELECT purpose_id, name, description FROM purpose "
+            f"WHERE purpose_id IN ({placeholders}) ORDER BY purpose_id",
+            self.SELECTABLE_PURPOSE_IDS,
+            table_names="purpose",
+        )
 
         definitions = tuple(
             {"purpose_id": row[0], "name": row[1], "description": row[2]} for row in rows

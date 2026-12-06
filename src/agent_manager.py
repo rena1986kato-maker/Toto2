@@ -1,6 +1,5 @@
 """Agent creation and atomic batch registration."""
 
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,15 +18,12 @@ class AgentManager:
 
     def create_agents(self, stimulus_id: int, purpose_ids: list[str] | tuple[str, ...]) -> tuple[Agent, ...]:
         selected_ids = tuple(purpose_ids) or ("P000",)
-        connection = sqlite3.connect(self.database_path, timeout=5)
-        try:
-            connection.execute("PRAGMA foreign_keys = ON")
-            rows = connection.execute(
-                f"SELECT purpose_id, name, description FROM purpose WHERE purpose_id IN ({','.join('?' for _ in selected_ids)})",
-                selected_ids,
-            ).fetchall()
-        finally:
-            connection.close()
+        rows = self.store.select(
+            "SELECT purpose_id, name, description FROM purpose "
+            f"WHERE purpose_id IN ({','.join('?' for _ in selected_ids)})",
+            selected_ids,
+            table_names="purpose",
+        )
         found = {row[0] for row in rows}
         missing = [purpose_id for purpose_id in selected_ids if purpose_id not in found]
         if missing:

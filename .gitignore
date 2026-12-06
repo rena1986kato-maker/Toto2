@@ -14,3 +14,6 @@ __pycache__/
 
 # Persistent local conversation data
 experiments/toto2.sqlite3*
+
+# SQLite data confirmation logs
+logs/sqlite/

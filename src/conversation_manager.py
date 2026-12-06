@@ -1,6 +1,5 @@
 """Conversation creation and read-only history access."""
 
-import sqlite3
 import uuid
 from pathlib import Path
 
@@ -20,29 +19,23 @@ class ConversationManager:
         return conversation
 
     def list_conversations(self) -> tuple[Conversation, ...]:
-        connection = sqlite3.connect(self.database_path, timeout=5)
-        try:
-            rows = connection.execute(
-                """SELECT conversation_id, title, created_at, updated_at
-                FROM conversation ORDER BY updated_at DESC, conversation_id DESC"""
-            ).fetchall()
-        finally:
-            connection.close()
+        rows = self.store.select(
+            """SELECT conversation_id, title, created_at, updated_at
+            FROM conversation ORDER BY updated_at DESC, conversation_id DESC""",
+            table_names="conversation",
+        )
         return tuple(Conversation(*row) for row in rows)
 
     def get_conversation(self, conversation_id: str) -> Conversation:
-        connection = sqlite3.connect(self.database_path, timeout=5)
-        try:
-            row = connection.execute(
-                """SELECT conversation_id, title, created_at, updated_at
-                FROM conversation WHERE conversation_id = ?""",
-                (conversation_id,),
-            ).fetchone()
-        finally:
-            connection.close()
-        if row is None:
+        rows = self.store.select(
+            """SELECT conversation_id, title, created_at, updated_at
+            FROM conversation WHERE conversation_id = ?""",
+            (conversation_id,),
+            table_names="conversation",
+        )
+        if not rows:
             raise LookupError(f"Conversation not found: {conversation_id}")
-        return Conversation(*row)
+        return Conversation(*rows[0])
 
     def get_turns(
         self,
@@ -52,28 +45,25 @@ class ConversationManager:
     ) -> tuple[ConversationTurn, ...]:
         if limit < 1:
             raise ValueError("Conversation history limit must be positive")
-        connection = sqlite3.connect(self.database_path, timeout=5)
-        try:
-            rows = connection.execute(
-                """SELECT
-                    turn.turn_id, turn.conversation_id, turn.turn_number,
-                    turn.ai_mode_id, turn.prompt_id, turn.purpose_id,
-                    stimulus.stimulus_id, stimulus.content, stimulus.input_at,
-                    turn.status, turn.started_at, turn.completed_at,
-                    turn.failed_stage, turn.error_info,
-                    response.content, response.agent_id, turn.context_truncated_turns
-                FROM conversation_turn AS turn
-                JOIN stimulus ON stimulus.stimulus_id = turn.stimulus_id
-                LEFT JOIN conversation_message AS response
-                    ON response.turn_id = turn.turn_id
-                    AND response.speaker_type = 'agent'
-                WHERE turn.conversation_id = ?
-                ORDER BY turn.turn_number DESC
-                LIMIT ?""",
-                (conversation_id, limit),
-            ).fetchall()
-        finally:
-            connection.close()
+        rows = self.store.select(
+            """SELECT
+                turn.turn_id, turn.conversation_id, turn.turn_number,
+                turn.ai_mode_id, turn.prompt_id, turn.purpose_id,
+                stimulus.stimulus_id, stimulus.content, stimulus.input_at,
+                turn.status, turn.started_at, turn.completed_at,
+                turn.failed_stage, turn.error_info,
+                response.content, response.agent_id, turn.context_truncated_turns
+            FROM conversation_turn AS turn
+            JOIN stimulus ON stimulus.stimulus_id = turn.stimulus_id
+            LEFT JOIN conversation_message AS response
+                ON response.turn_id = turn.turn_id
+                AND response.speaker_type = 'agent'
+            WHERE turn.conversation_id = ?
+            ORDER BY turn.turn_number DESC
+            LIMIT ?""",
+            (conversation_id, limit),
+            table_names=("conversation_turn", "stimulus", "conversation_message"),
+        )
         turns = tuple(
             ConversationTurn(
                 turn_id=row[0],
@@ -99,28 +89,25 @@ class ConversationManager:
     def get_llm_history(self, conversation_id: str, limit: int = 10) -> tuple[ConversationTurn, ...]:
         if limit < 1:
             raise ValueError("LLM history limit must be positive")
-        connection = sqlite3.connect(self.database_path, timeout=5)
-        try:
-            rows = connection.execute(
-                """SELECT
-                    turn.turn_id, turn.conversation_id, turn.turn_number,
-                    turn.ai_mode_id, turn.prompt_id, turn.purpose_id,
-                    stimulus.stimulus_id, stimulus.content, stimulus.input_at,
-                    turn.status, turn.started_at, turn.completed_at,
-                    turn.failed_stage, turn.error_info,
-                    response.content, response.agent_id, turn.context_truncated_turns
-                FROM conversation_turn AS turn
-                JOIN stimulus ON stimulus.stimulus_id = turn.stimulus_id
-                JOIN conversation_message AS response
-                    ON response.turn_id = turn.turn_id
-                    AND response.speaker_type = 'agent'
-                WHERE turn.conversation_id = ? AND turn.status = 'completed'
-                ORDER BY turn.turn_number DESC
-                LIMIT ?""",
-                (conversation_id, limit),
-            ).fetchall()
-        finally:
-            connection.close()
+        rows = self.store.select(
+            """SELECT
+                turn.turn_id, turn.conversation_id, turn.turn_number,
+                turn.ai_mode_id, turn.prompt_id, turn.purpose_id,
+                stimulus.stimulus_id, stimulus.content, stimulus.input_at,
+                turn.status, turn.started_at, turn.completed_at,
+                turn.failed_stage, turn.error_info,
+                response.content, response.agent_id, turn.context_truncated_turns
+            FROM conversation_turn AS turn
+            JOIN stimulus ON stimulus.stimulus_id = turn.stimulus_id
+            JOIN conversation_message AS response
+                ON response.turn_id = turn.turn_id
+                AND response.speaker_type = 'agent'
+            WHERE turn.conversation_id = ? AND turn.status = 'completed'
+            ORDER BY turn.turn_number DESC
+            LIMIT ?""",
+            (conversation_id, limit),
+            table_names=("conversation_turn", "stimulus", "conversation_message"),
+        )
         newest_first = tuple(
             ConversationTurn(
                 turn_id=row[0],

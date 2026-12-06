@@ -53,8 +53,10 @@ class ConversationTests(unittest.TestCase):
         self.temp.cleanup()
 
     @staticmethod
-    def response(text):
-        return io.BytesIO(json.dumps({"response": text}).encode("utf-8"))
+    def response(text, **metadata):
+        return io.BytesIO(
+            json.dumps({"response": text, **metadata}).encode("utf-8")
+        )
 
     def test_schema_migration_and_purpose_registration_are_idempotent(self):
         self.store.migrate()
@@ -141,12 +143,17 @@ class ConversationTests(unittest.TestCase):
         def fake_urlopen(request, timeout):
             self.assertGreater(timeout, 0)
             payload = json.loads(request.data.decode("utf-8"))
-            calls.append(payload["prompt"])
+            calls.append(payload)
             if len(calls) == 1:
                 self.assertIn("意図・背景", payload["prompt"])
-                return self.response("意図: 続きの話題。")
+                self.assertIn("300字程度", payload["prompt"])
+                self.assertEqual(
+                    payload["options"]["num_predict"],
+                    AgentResponder.ANALYSIS_MAX_OUTPUT_TOKENS,
+                )
+                return self.response("意図: 続きの話題。", eval_count=12)
             self.assertIn("回答用の整理要点", payload["prompt"])
-            return self.response("整理した最終回答です。")
+            return self.response("整理した最終回答です。", eval_count=20)
 
         with patch("agent_responder.urllib.request.urlopen", side_effect=fake_urlopen):
             result = self.controller.run_conversation_turn(
@@ -157,12 +164,45 @@ class ConversationTests(unittest.TestCase):
 
         self.assertTrue(result.success, result.error_info)
         self.assertEqual(len(calls), 2)
-        for prompt in calls:
+        for call in calls:
+            prompt = call["prompt"]
             self.assertIn("最初の利用者メッセージ", prompt)
             self.assertIn("前のAgent応答です。", prompt)
             self.assertIn("次の利用者メッセージ", prompt)
         self.assertEqual(result.agents[0].purpose_id, "P000")
         self.assertEqual(result.agent_response.text, "整理した最終回答です。")
+
+    def test_deep_thinking_uses_actual_analysis_tokens_instead_of_character_estimate(self):
+        analysis = "あ" * 500
+        self.assertGreater(
+            AgentResponder._estimate_tokens(analysis),
+            AgentResponder.ANALYSIS_RESPONSE_RESERVE,
+        )
+        calls = []
+
+        def fake_urlopen(request, timeout):
+            self.assertGreater(timeout, 0)
+            payload = json.loads(request.data.decode("utf-8"))
+            calls.append(payload)
+            if len(calls) == 1:
+                return self.response(analysis, eval_count=300)
+            return self.response("実トークン数を使った最終回答です。", eval_count=15)
+
+        with patch("agent_responder.urllib.request.urlopen", side_effect=fake_urlopen):
+            result = self.controller.run_conversation_turn(
+                "考えを整理したい", "deep_thinking"
+            )
+
+        self.assertTrue(result.success, result.error_info)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0]["options"]["num_predict"],
+            AgentResponder.ANALYSIS_MAX_OUTPUT_TOKENS,
+        )
+        self.assertEqual(
+            result.agent_response.text,
+            "実トークン数を使った最終回答です。",
+        )
 
     def _seed_completed_turn(self, conversation_id, number, content, response):
         turn_id, _, stimulus = self.store.start_conversation_turn(

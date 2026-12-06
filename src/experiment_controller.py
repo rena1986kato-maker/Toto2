@@ -27,12 +27,12 @@ class ExperimentController:
         self.database_path = Path(database_path) if database_path else create_experiment_database_path(self.project_root)
         self.store = SQLiteStore(self.database_path)
         self.stimulus_manager = StimulusManager(self.store)
-        self.selector = PurposeSelector(self.database_path)
+        self.selector = PurposeSelector(self.store)
         self.agent_manager = AgentManager(self.database_path, self.store)
         self.agent_responder = AgentResponder()
         self.conversation_manager = ConversationManager(self.database_path, self.store)
         self.display_queue: queue.Queue = queue.Queue()
-        self.observer = Observer(self.database_path, self.display_queue)
+        self.observer = Observer(self.store, self.display_queue)
         self._prepared = False
         self._purposes: dict[str, Purpose] = {}
         self._run_number = 0
