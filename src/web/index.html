@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d2c50">
+  <title>Toto2 Conversation</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Yu Gothic UI", "Meiryo", sans-serif;
+      background: #edf5fc;
+      color: #102d4c;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(900px, 100%); margin: 0 auto; padding: 18px; }
+    header { color: #f2fbff; background: #0d2c50; padding: 16px 20px; }
+    header h1 { margin: 0; font-size: 1.25rem; }
+    section { margin-top: 14px; padding: 16px; background: white; border: 1px solid #c9e2f5; border-radius: 10px; }
+    label { display: block; margin-bottom: 6px; font-weight: 700; }
+    select, textarea, button { font: inherit; }
+    select, textarea { width: 100%; padding: 11px; border: 1px solid #89c9f4; border-radius: 6px; background: #fbfdff; color: inherit; }
+    textarea { min-height: 100px; resize: vertical; }
+    .row { display: flex; gap: 10px; align-items: end; }
+    .row > div { flex: 1; }
+    button { border: 0; border-radius: 6px; padding: 10px 15px; background: #1679e8; color: white; cursor: pointer; }
+    button.secondary { background: #496884; }
+    button:disabled { opacity: .6; cursor: wait; }
+    #status { min-height: 1.5em; margin: 10px 0 0; color: #496884; }
+    #status.error { color: #bd3e5b; }
+    #history { display: flex; flex-direction: column; gap: 12px; }
+    .turn { padding: 12px; border: 1px solid #d5e6f4; border-radius: 8px; overflow-wrap: anywhere; }
+    .turn h3 { margin: 0 0 8px; font-size: .9rem; color: #496884; }
+    .message { white-space: pre-wrap; margin: 8px 0; }
+    .speaker { font-weight: 700; }
+    .error-text { color: #bd3e5b; white-space: pre-wrap; }
+    .notice { color: #805c12; font-size: .9rem; }
+    .empty { color: #496884; }
+    @media (max-width: 600px) {
+      main { padding: 10px; }
+      section { padding: 12px; }
+      .row { align-items: stretch; flex-direction: column; }
+      .row button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header><h1>Toto2 Conversation</h1></header>
+  <main>
+    <section aria-label="AIモード">
+      <div class="row">
+        <div>
+          <label for="mode">AIモード</label>
+          <select id="mode">
+            <option value="conversation">会話重視</option>
+            <option value="deep_thinking">熟考重視</option>
+          </select>
+        </div>
+        <div>
+          <label for="conversation">会話履歴</label>
+          <select id="conversation"><option value="">新しい会話</option></select>
+        </div>
+        <button id="newConversation" class="secondary" type="button">新しい会話</button>
+      </div>
+    </section>
+    <section aria-label="メッセージ入力">
+      <form id="messageForm">
+        <label for="message">メッセージ</label>
+        <textarea id="message" maxlength="20000" required placeholder="メッセージを入力してください"></textarea>
+        <div class="row" style="margin-top: 10px">
+          <button id="send" type="submit">送信</button>
+          <button id="copy" class="secondary" type="button">表示中の会話をコピー</button>
+        </div>
+      </form>
+      <p id="status" role="status" aria-live="polite"></p>
+    </section>
+    <section aria-label="会話履歴">
+      <h2>会話履歴（新しい順）</h2>
+      <div id="history"><p class="empty">会話はまだありません。</p></div>
+    </section>
+  </main>
+  <script>
+    const modeNames = { conversation: "会話重視", deep_thinking: "熟考重視" };
+    const state = { conversationId: null, turns: [], busy: false };
+    const conversationSelect = document.getElementById("conversation");
+    const historyPanel = document.getElementById("history");
+    const statusLine = document.getElementById("status");
+    const sendButton = document.getElementById("send");
+
+    function setStatus(message, failed = false) {
+      statusLine.textContent = message;
+      statusLine.classList.toggle("error", failed);
+    }
+
+    function textNode(parent, tag, className, value) {
+      const element = document.createElement(tag);
+      if (className) element.className = className;
+      element.textContent = value;
+      parent.appendChild(element);
+      return element;
+    }
+
+    function renderTurns(turns) {
+      state.turns = turns;
+      historyPanel.replaceChildren();
+      if (!turns.length) {
+        textNode(historyPanel, "p", "empty", "会話はまだありません。");
+        return;
+      }
+      for (const turn of turns) {
+        const card = document.createElement("article");
+        card.className = "turn";
+        const mode = modeNames[turn.ai_mode_id] || turn.ai_mode_id;
+        textNode(card, "h3", "", `Turn ${turn.turn_number} · ${mode} · ${turn.status}`);
+        textNode(card, "div", "speaker", "あなた");
+        textNode(card, "p", "message", turn.stimulus);
+        if (turn.response) {
+          textNode(card, "div", "speaker", `Agent · ${turn.purpose_id}`);
+          textNode(card, "p", "message", turn.response);
+        }
+        if (turn.status === "processing") {
+          textNode(card, "p", "notice", "応答を生成中です。");
+        }
+        if (turn.status === "failed") {
+          textNode(card, "p", "error-text", `${turn.failed_stage || "処理"}で失敗: ${turn.error_info || "詳細なし"}`);
+        }
+        if (turn.context_truncated_turns > 0) {
+          textNode(card, "p", "notice",
+            `LLM入力から古い完了済みターン${turn.context_truncated_turns}件を除外しました（保存履歴は保持）。`);
+        }
+        historyPanel.appendChild(card);
+      }
+    }
+
+    async function refreshConversations(keepSelection = true) {
+      const previous = keepSelection ? state.conversationId : null;
+      const response = await fetch("/api/conversations");
+      if (!response.ok) throw new Error("会話一覧を取得できませんでした。");
+      const data = await response.json();
+      conversationSelect.replaceChildren(new Option("新しい会話", ""));
+      for (const item of data.conversations) {
+        conversationSelect.add(new Option(item.label, item.conversation_id));
+      }
+      state.conversationId = previous && data.conversations.some(
+        item => item.conversation_id === previous
+      ) ? previous : null;
+      conversationSelect.value = state.conversationId || "";
+    }
+
+    async function loadTurns() {
+      if (!state.conversationId) {
+        renderTurns([]);
+        return;
+      }
+      const response = await fetch(`/api/conversations/${encodeURIComponent(state.conversationId)}/turns`);
+      if (!response.ok) throw new Error("会話履歴を取得できませんでした。");
+      const data = await response.json();
+      renderTurns(data.turns);
+    }
+
+    conversationSelect.addEventListener("change", async () => {
+      state.conversationId = conversationSelect.value || null;
+      try {
+        await loadTurns();
+        setStatus("");
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    });
+
+    document.getElementById("newConversation").addEventListener("click", () => {
+      state.conversationId = null;
+      conversationSelect.value = "";
+      renderTurns([]);
+      setStatus("新しい会話を開始します。");
+      document.getElementById("message").focus();
+    });
+
+    document.getElementById("messageForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      if (state.busy) return;
+      const message = document.getElementById("message").value;
+      if (!message.trim()) {
+        setStatus("メッセージを入力してください。", true);
+        return;
+      }
+      state.busy = true;
+      sendButton.disabled = true;
+      setStatus("処理中です。Agentの応答を待っています。");
+      try {
+        const response = await fetch("/api/turn", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            conversation_id: state.conversationId,
+            ai_mode_id: document.getElementById("mode").value,
+            content: message
+          })
+        });
+        const result = await response.json();
+        if (result.conversation_id) state.conversationId = result.conversation_id;
+        await refreshConversations();
+        conversationSelect.value = state.conversationId || "";
+        await loadTurns();
+        if (!response.ok || !result.success) {
+          setStatus(result.error_info || "ターンの処理に失敗しました。", true);
+        } else {
+          document.getElementById("message").value = "";
+          const suffix = result.context_truncated_turns
+            ? ` 古い履歴${result.context_truncated_turns}件はLLM入力から除外しました（DBには保持）。`
+            : "";
+          setStatus(`応答が完了しました。${suffix}`);
+        }
+      } catch (error) {
+        setStatus(error.message || "サーバーに接続できません。", true);
+      } finally {
+        state.busy = false;
+        sendButton.disabled = false;
+      }
+    });
+
+    document.getElementById("copy").addEventListener("click", async () => {
+      const text = [...state.turns].reverse().map(turn => {
+        const mode = modeNames[turn.ai_mode_id] || turn.ai_mode_id;
+        const response = turn.response || `[${turn.status}] ${turn.error_info || ""}`;
+        return `Turn ${turn.turn_number} (${mode}, ${turn.purpose_id})\nユーザー:\n${turn.stimulus}\n\nAgent:\n${response}`;
+      }).join("\n\n---\n\n");
+      if (!text) {
+        setStatus("コピーする会話がありません。", true);
+        return;
+      }
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const temporary = document.createElement("textarea");
+          temporary.value = text;
+          temporary.style.position = "fixed";
+          temporary.style.opacity = "0";
+          document.body.appendChild(temporary);
+          temporary.select();
+          const copied = document.execCommand("copy");
+          temporary.remove();
+          if (!copied) throw new Error("このブラウザーではコピーできませんでした。");
+        }
+        setStatus("会話履歴をコピーしました。");
+      } catch (error) {
+        setStatus(error.message || "コピーに失敗しました。", true);
+      }
+    });
+
+    refreshConversations(false).then(loadTurns).catch(error => setStatus(error.message, true));
+  </script>
+</body>
+</html>

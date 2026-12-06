@@ -41,6 +41,33 @@ class AgentResponse:
 
 
 @dataclass(frozen=True)
+class Conversation:
+    conversation_id: str
+    title: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ConversationTurn:
+    turn_id: int
+    conversation_id: str
+    turn_number: int
+    ai_mode_id: str
+    prompt_id: str
+    purpose_id: str
+    stimulus: Stimulus
+    status: str
+    started_at: str
+    completed_at: str | None = None
+    failed_stage: str | None = None
+    error_info: str | None = None
+    response_text: str | None = None
+    agent_id: int | None = None
+    context_truncated_turns: int = 0
+
+
+@dataclass(frozen=True)
 class ExecutionEvent:
     run_id: str
     status: str
@@ -50,6 +77,8 @@ class ExecutionEvent:
     stimulus_id: str | None = None
     stimulus_db_id: int | None = None
     error_info: str | None = None
+    conversation_id: str | None = None
+    turn_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +91,9 @@ class ExecutionResult:
     failed_stage: str | None = None
     error_info: str | None = None
     agent_response: AgentResponse | None = None
+    conversation_id: str | None = None
+    turn_id: int | None = None
+    context_truncated_turns: int = 0
 
 
 @dataclass(frozen=True)
@@ -71,3 +103,5 @@ class ObserverData:
     purpose_ids: tuple[str, ...] = ()
     agents: tuple[Agent, ...] = field(default_factory=tuple)
     agent_response: AgentResponse | None = None
+    conversation_id: str | None = None
+    turn_id: int | None = None
