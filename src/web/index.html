@@ -92,7 +92,13 @@
   </main>
   <script>
     const modeNames = { conversation: "会話重視", deep_thinking: "熟考重視" };
-    const state = { conversationId: null, turns: [], busy: false };
+    const state = {
+      conversationId: null,
+      turns: [],
+      busy: false,
+      searchByTurnId: {},
+      searchByComparison: {}
+    };
     const conversationSelect = document.getElementById("conversation");
     const historyPanel = document.getElementById("history");
     const comparisonsPanel = document.getElementById("comparisons");
@@ -113,6 +119,21 @@
       return element;
     }
 
+    function searchSummary(search) {
+      const statusNames = {
+        not_needed: "検索不要",
+        found: "結果あり",
+        not_found: "根拠なし",
+        unavailable: "検索不可",
+        invalid: "判定不正"
+      };
+      const sources = (search.source_urls || []).join(" ");
+      return `検索: ${statusNames[search.status] || search.status}` +
+        ` · 検索語=${search.query || "なし"}` +
+        ` · ${search.result_count}件 · ${search.elapsed_ms}ms` +
+        (sources ? ` · ${sources}` : "");
+    }
+
     function renderTurns(turns) {
       state.turns = turns;
       historyPanel.replaceChildren();
@@ -130,6 +151,10 @@
         if (turn.response) {
           textNode(card, "div", "speaker", `Agent · ${turn.purpose_id}`);
           textNode(card, "p", "message", turn.response);
+        }
+        const search = turn.search || state.searchByTurnId[turn.turn_id];
+        if (search) {
+          textNode(card, "p", "notice", searchSummary(search));
         }
         if (turn.status === "processing") {
           textNode(card, "p", "notice", "応答を生成中です。");
@@ -175,6 +200,12 @@
           textNode(resultCard, "h4", "", `${mode} · ${result.status}`);
           if (result.response) {
             textNode(resultCard, "p", "message", result.response);
+          }
+          const cachedSearch = state.searchByComparison[comparison.comparison_id];
+          const search = result.search ||
+            (cachedSearch ? cachedSearch[result.ai_mode_id] : null);
+          if (search) {
+            textNode(resultCard, "p", "notice", searchSummary(search));
           }
           if (result.status === "failed") {
             textNode(
@@ -274,6 +305,9 @@
         });
         const result = await response.json();
         if (result.conversation_id) state.conversationId = result.conversation_id;
+        if (result.turn_id && result.search) {
+          state.searchByTurnId[result.turn_id] = result.search;
+        }
         await refreshConversations();
         conversationSelect.value = state.conversationId || "";
         await loadTurns();
@@ -317,6 +351,13 @@
         });
         const result = await response.json();
         if (result.conversation_id) state.conversationId = result.conversation_id;
+        if (result.comparison_id) {
+          const transientSearch = {};
+          for (const item of result.results || []) {
+            if (item.search) transientSearch[item.ai_mode_id] = item.search;
+          }
+          state.searchByComparison[result.comparison_id] = transientSearch;
+        }
         await refreshConversations();
         conversationSelect.value = state.conversationId || "";
         await loadTurns();

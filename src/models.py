@@ -35,9 +35,19 @@ class Agent:
 
 
 @dataclass(frozen=True)
+class SearchMetadata:
+    status: str
+    query: str | None = None
+    result_count: int = 0
+    elapsed_ms: int = 0
+    source_urls: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class AgentResponse:
     agent: Agent
     text: str
+    search: SearchMetadata | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +87,7 @@ class ComparisonModeResult:
     failed_stage: str | None = None
     error_info: str | None = None
     completed_at: str | None = None
+    search: SearchMetadata | None = None
 
 
 @dataclass(frozen=True)
