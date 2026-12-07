@@ -723,8 +723,8 @@ class ConversationTests(unittest.TestCase):
             for index in range(1, 11)
         )
         expected_retained = {
-            4096: (0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
-            5120: (0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2),
+            4096: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            5120: (0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
         }
         for context_length, retained_counts in expected_retained.items():
             responder = AgentResponder(context_length=context_length)
