@@ -135,7 +135,7 @@ class ConversationTests(unittest.TestCase):
                 self.assertIn(section, prompt)
 
         self.assertIn("利用者の相談相手です", prompt)
-        self.assertIn("会話履歴は、同じConversation内で完了した過去", prompt)
+        self.assertIn("会話履歴は同じConversation内の完了済みの発言", prompt)
         self.assertIn("丁寧な標準語", prompt)
         self.assertIn("簡潔さを優先して回答内容を省略したり曖昧にしたりしない", prompt)
         self.assertIn("今回のStimulus", prompt)
@@ -153,8 +153,8 @@ class ConversationTests(unittest.TestCase):
             self.assertFalse(payload["think"])
             self.assertNotIn("P000", payload["prompt"])
             self.assertNotIn("分からないことを整理する", payload["prompt"])
-            self.assertIn("不確かな事実や固有名詞の意味を創作しないでください", payload["prompt"])
-            self.assertIn("誤りを指摘された場合は、内容を確認して誤りを認め、適切に訂正してください", payload["prompt"])
+            self.assertIn("不確かな情報や固有名詞を創作せず", payload["prompt"])
+            self.assertIn("誤りを指摘された場合は認めて訂正してください", payload["prompt"])
             return self.response("会話を続ける返答です。")
 
         self.controller.selector.select = lambda *_: self.fail("PurposeSelector must not run")
