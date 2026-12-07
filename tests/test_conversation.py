@@ -136,8 +136,14 @@ class ConversationTests(unittest.TestCase):
 
         self.assertIn("利用者の相談相手です", prompt)
         self.assertIn("会話履歴は同じConversation内の完了済みの発言", prompt)
+        self.assertIn("履歴から話題の流れ、発言の背景", prompt)
+        self.assertIn("履歴を繰り返すのではなく、今回の返答に必要な情報を選んで活用", prompt)
         self.assertIn("丁寧な標準語", prompt)
-        self.assertIn("簡潔さを優先して回答内容を省略したり曖昧にしたりしない", prompt)
+        self.assertIn("必要な情報を保って簡潔にし、簡潔さのために内容を省略・曖昧化しない", prompt)
+        self.assertIn(
+            "正確性と回答の十分さ、履歴との整合性、自然さ、簡潔さの順に優先",
+            prompt,
+        )
         self.assertIn("今回のStimulus", prompt)
         self.assertIn("今回の入力への返答だけを出力してください", prompt)
 
