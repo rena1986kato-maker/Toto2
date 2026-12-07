@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from experiment_controller import ExperimentController
-from models import ConversationComparison
+from models import ConversationComparison, SearchMetadata
 
 
 MAX_REQUEST_BYTES = 1_000_000
@@ -36,6 +36,18 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
         self._send_json(status, {"error": message})
 
     @staticmethod
+    def _search_json(search: SearchMetadata | None) -> dict[str, object] | None:
+        if search is None:
+            return None
+        return {
+            "status": search.status,
+            "query": search.query,
+            "result_count": search.result_count,
+            "elapsed_ms": search.elapsed_ms,
+            "source_urls": list(search.source_urls),
+        }
+
+    @staticmethod
     def _comparison_json(comparison: ConversationComparison) -> dict[str, object]:
         return {
             "comparison_id": comparison.comparison_id,
@@ -56,6 +68,7 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
                     "failed_stage": result.failed_stage,
                     "error_info": result.error_info,
                     "completed_at": result.completed_at,
+                    "search": WebWorkbenchHandler._search_json(result.search),
                 }
                 for result in comparison.results
             ],
@@ -124,6 +137,7 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
                             "failed_stage": turn.failed_stage,
                             "error_info": turn.error_info,
                             "context_truncated_turns": turn.context_truncated_turns,
+                            "search": None,
                         }
                         for turn in turns
                     ]
@@ -230,6 +244,11 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
                 "failed_stage": result.failed_stage,
                 "error_info": result.error_info,
                 "context_truncated_turns": result.context_truncated_turns,
+                "search": (
+                    self._search_json(result.agent_response.search)
+                    if result.agent_response
+                    else None
+                ),
             },
         )
 

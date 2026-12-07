@@ -2,6 +2,7 @@
 
 import queue
 import threading
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from models import (
     ExecutionEvent,
     ExecutionResult,
     Purpose,
+    SearchMetadata,
 )
 from observer import Observer
 from purpose_catalog_loader import register_purpose_catalog
@@ -386,7 +388,9 @@ class ExperimentController:
             self.store.finish_conversation_comparison(comparison_id, _utc_now())
             return self.conversation_manager.get_comparison(comparison_id)
 
+        search_by_mode: dict[str, SearchMetadata | None] = {}
         for ai_mode_id in AgentResponder.MODES:
+            search_metadata: SearchMetadata | None = None
             try:
                 response, _ = self.agent_responder.respond_for_mode(
                     stimulus,
@@ -406,6 +410,7 @@ class ExperimentController:
                     agents[0].agent_id,
                 )
             else:
+                search_metadata = response.search
                 self.store.complete_comparison_result(
                     comparison_id,
                     ai_mode_id,
@@ -413,6 +418,14 @@ class ExperimentController:
                     response.text,
                     _utc_now(),
                 )
+            search_by_mode[ai_mode_id] = search_metadata
 
         self.store.finish_conversation_comparison(comparison_id, _utc_now())
-        return self.conversation_manager.get_comparison(comparison_id)
+        comparison = self.conversation_manager.get_comparison(comparison_id)
+        return replace(
+            comparison,
+            results=tuple(
+                replace(result, search=search_by_mode.get(result.ai_mode_id))
+                for result in comparison.results
+            ),
+        )
