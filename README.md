@@ -29,7 +29,7 @@ Choose **会話重視** for a single-call conversational response or **熟考重
 
 Deep Thinking asks Ollama for a concise analysis summary (about 300 Japanese characters) and caps that first call at 768 generated tokens. When Ollama provides `eval_count`, it is used to check the analysis output budget; a conservative text estimate is used only if that metadata is absent. If the generation reaches its output limit, the turn still fails explicitly rather than using a potentially incomplete summary.
 
-Both conversation prompts instruct the Agent to use the same conversation history, answer directly, avoid inventing uncertain facts or proper names, correct acknowledged errors, and not claim external searches that were not performed. These prompt rules are not an automatic quality guarantee.
+Both conversation prompts instruct the Agent to use the same conversation history, answer directly, avoid inventing uncertain facts or proper names, correct acknowledged errors, and not claim external searches that were not performed. These prompt rules are not an automatic quality guarantee. Set `TOTO2_CONVERSATION_PROMPT=v1` (default) or `v2` to select the conversation prompt; any other value falls back to v1. The v2 prompt adds a short-response instruction only for short acknowledgements, thanks, and greetings matching the configured prefix list. The deep-thinking prompts are unchanged.
 
 Use **同じ履歴で両モードを比較** to send one input to both modes using the same completed pre-send history and the same context-budget selection. Comparison inputs and per-mode outcomes are stored separately from normal conversation turns and are shown in the dedicated comparison panel; they are not added to later LLM conversation history. If one mode fails, its error and the other mode's outcome are retained independently. The comparison does not fix Ollama sampling settings such as `temperature` or `seed`, so it controls the input/history, not generation randomness.
 
@@ -42,7 +42,12 @@ The Ollama settings are read from:
 - `TOTO2_OLLAMA_BASE_URL` (default `http://127.0.0.1:11434`)
 - `TOTO2_OLLAMA_MODEL` (default `qwen3.5:4b`)
 - `TOTO2_OLLAMA_TIMEOUT_SECONDS` (default `120`)
-- `TOTO2_OLLAMA_CONTEXT_LENGTH` (default `4096`; used as a context-budget estimate)
+- `TOTO2_OLLAMA_CONTEXT_LENGTH` (default `4096`; used for the application context budget and sent as Ollama `options.num_ctx` on every HTML conversation/deep-thinking request)
+- `TOTO2_OLLAMA_TEMPERATURE` (optional float; omitted from Ollama options when unset)
+- `TOTO2_OLLAMA_SEED` (optional integer; omitted from Ollama options when unset)
+- `TOTO2_CONVERSATION_PROMPT` (`v1` by default, or `v2`; invalid values use `v1`)
+
+For HTML conversation/deep-thinking requests, configured temperature and seed are sent in every `/api/generate` request. Deep Thinking Step 1 also retains its `num_predict` limit. Explicitly sending `num_ctx` changes Ollama's previous default-context behavior for these two modes. The existing Tkinter single-experiment flow does not use these new conversation options and remains unchanged.
 
 Ollama must be running and the configured model must be available before sending a message. The application does not install or start Ollama.
 

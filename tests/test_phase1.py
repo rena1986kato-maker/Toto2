@@ -129,6 +129,7 @@ class PhaseOneTests(unittest.TestCase):
                     self.assertFalse(payload["stream"])
                     self.assertFalse(payload["think"])
                     self.assertNotIn("format", payload)
+                    self.assertNotIn("options", payload)
                     prompt = payload["prompt"]
                     for value in (stimulus.content, agent.purpose_id, purpose.name, purpose.description):
                         self.assertIn(value, prompt)
