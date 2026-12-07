@@ -464,6 +464,11 @@ class ConversationTests(unittest.TestCase):
         self.assertTrue(result.success, result.error_info)
         search.assert_not_called()
         self.assertIsNone(result.agent_response.search)
+        analysis_prompt = json.loads(
+            llm.call_args_list[0].args[0].data.decode("utf-8")
+        )["prompt"]
+        self.assertNotIn("検索語", analysis_prompt)
+        self.assertNotIn("検索するのは", analysis_prompt)
         final_prompt = json.loads(llm.call_args.args[0].data.decode("utf-8"))["prompt"]
         self.assertNotIn("検索語:", final_prompt)
         self.assertNotIn("検索結果データ", final_prompt)
@@ -674,59 +679,157 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(selected[-1].turn_number, 10)
         self.assertLessEqual(len(selected), AgentResponder.HISTORY_TURN_LIMIT)
 
-    def test_shared_history_selection_reserves_worst_case_search_result_block(self):
+    def test_shared_history_selection_matches_e733dea_for_each_history_length(self):
         stimulus = Stimulus(100, "今回の入力", "2026-01-01T00:00:00Z")
-        history = (
+        history = tuple(
             ConversationTurn(
-                turn_id=1,
+                turn_id=index,
                 conversation_id="conversation",
-                turn_number=1,
+                turn_number=index,
                 ai_mode_id="conversation",
                 prompt_id="PROMPT_CONVERSATION_V1",
                 purpose_id="P000",
-                stimulus=Stimulus(1, "過去の入力" * 100, "2026-01-01T00:00:00Z"),
+                stimulus=Stimulus(
+                    index, f"入力{index}" * 100, "2026-01-01T00:00:00Z"
+                ),
                 status="completed",
                 started_at="2026-01-01T00:00:00Z",
-                response_text="過去の回答" * 100,
-                agent_id=1,
-            ),
+                response_text=f"応答{index}" * 100,
+                agent_id=index,
+            )
+            for index in range(1, 11)
         )
-        analysis_placeholder = "A" * int(
-            (AgentResponder.ANALYSIS_RESPONSE_RESERVE - 32) / 1.2 * 3
-        )
-        max_search_results = AgentResponder._maximum_search_results()
-        empty_history_prompt = AgentResponder._deep_final_prompt(
-            stimulus,
-            (),
-            analysis_placeholder,
-            "found",
-            "あ" * 60,
-            max_search_results,
-        )
-        empty_history_prompts = (
-            AgentResponder._conversation_prompt(stimulus, ()),
-            AgentResponder._deep_analysis_prompt(stimulus, ()),
-            empty_history_prompt,
-        )
-        context_length = max(
-            AgentResponder._estimate_tokens(empty_history_prompts[0])
-            + AgentResponder.FINAL_RESPONSE_RESERVE,
-            AgentResponder._estimate_tokens(empty_history_prompts[1])
-            + AgentResponder.ANALYSIS_RESPONSE_RESERVE,
-            AgentResponder._estimate_tokens(empty_history_prompts[2])
-            + AgentResponder.FINAL_RESPONSE_RESERVE,
-        )
-        responder = AgentResponder(context_length=context_length)
+        expected_retained = {
+            4096: (0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
+            5120: (0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2),
+        }
+        for context_length, retained_counts in expected_retained.items():
+            responder = AgentResponder(context_length=context_length)
+            for history_length, expected_count in enumerate(retained_counts):
+                with self.subTest(
+                    context_length=context_length, history_length=history_length
+                ):
+                    selected, omitted = responder.select_shared_history(
+                        stimulus, history[:history_length]
+                    )
+                    self.assertEqual(len(selected), expected_count)
+                    self.assertEqual(omitted, history_length - expected_count)
 
-        selected, omitted = responder.select_shared_history(stimulus, history)
+    def test_final_prompt_drops_search_result_count_before_shortening_result_text(self):
+        stimulus = Stimulus(100, "今回の入力", "2026-01-01T00:00:00Z")
+        query = "budget-test"
+        results = tuple(
+            SearchResult(
+                f"結果タイトル{index}" + ("あ" * 90),
+                f"https://example.org/{index}",
+                "検索結果スニペット" * 10,
+            )
+            for index in range(3)
+        )
+        analysis = "短い分析要点です。"
 
-        self.assertEqual(selected, ())
-        self.assertEqual(omitted, 1)
+        two_result_prompt = AgentResponder._deep_final_prompt(
+            stimulus, (), analysis, "found", query, results[:2]
+        )
+        count_responder = AgentResponder(
+            context_length=AgentResponder._estimate_tokens(two_result_prompt)
+            + AgentResponder.FINAL_RESPONSE_RESERVE
+        )
+        prompt, status, retained = count_responder._fit_search_results_to_context(
+            stimulus, (), analysis, query, results
+        )
+        self.assertEqual(status, "found")
+        self.assertEqual(len(retained), 2)
         self.assertLessEqual(
-            AgentResponder._estimate_tokens(empty_history_prompt)
+            AgentResponder._estimate_tokens(prompt)
             + AgentResponder.FINAL_RESPONSE_RESERVE,
-            context_length,
+            count_responder.context_length,
         )
+
+        one_full_prompt = AgentResponder._deep_final_prompt(
+            stimulus, (), analysis, "found", query, results[:1]
+        )
+        one_short_prompt = AgentResponder._deep_final_prompt(
+            stimulus, (), analysis, "found", query, results[:1], 40
+        )
+        self.assertGreater(
+            AgentResponder._estimate_tokens(one_full_prompt),
+            AgentResponder._estimate_tokens(one_short_prompt),
+        )
+        text_responder = AgentResponder(
+            context_length=AgentResponder._estimate_tokens(one_short_prompt)
+            + AgentResponder.FINAL_RESPONSE_RESERVE
+        )
+        prompt, status, retained = text_responder._fit_search_results_to_context(
+            stimulus, (), analysis, query, results[:1]
+        )
+        self.assertEqual(status, "found")
+        self.assertEqual(len(retained), 1)
+        data_start = prompt.index("<検索結果データ>\n") + len("<検索結果データ>\n")
+        data_end = prompt.index("\n</検索結果データ>")
+        encoded_results = json.loads(prompt[data_start:data_end])
+        self.assertEqual(len(encoded_results[0]["title"]), 40)
+        self.assertEqual(len(encoded_results[0]["snippet"]), 0)
+        self.assertLessEqual(
+            AgentResponder._estimate_tokens(prompt)
+            + AgentResponder.FINAL_RESPONSE_RESERVE,
+            text_responder.context_length,
+        )
+
+    def test_final_prompt_uses_unavailable_when_no_search_result_fits(self):
+        stimulus = Stimulus(100, "今回の入力", "2026-01-01T00:00:00Z")
+        analysis = "短い分析要点です。"
+        result = SearchResult("見出し", "https://example.org/source", "説明")
+        unavailable_prompt = AgentResponder._deep_final_prompt(
+            stimulus, (), analysis, "unavailable", "budget-test"
+        )
+        responder = AgentResponder(
+            context_length=AgentResponder._estimate_tokens(unavailable_prompt)
+            + AgentResponder.FINAL_RESPONSE_RESERVE
+        )
+
+        prompt, status, retained = responder._fit_search_results_to_context(
+            stimulus, (), analysis, "budget-test", (result,)
+        )
+
+        self.assertEqual(status, "unavailable")
+        self.assertEqual(retained, ())
+        self.assertIn("検索を試みましたが利用できず", prompt)
+        self.assertNotIn("<検索結果データ>", prompt)
+
+    def test_site_restriction_requires_an_explicit_http_url(self):
+        provider = self.controller.agent_responder.search_provider
+        cases = (
+            ("example.comのサイトで確認したい", "site-query"),
+            ("README.mdを確認したい", "site-query"),
+            ("Node.jsについて確認したい", "site-query"),
+            ("https://example.com を確認したい", "site-query site:example.com"),
+        )
+        for index, (content, expected_query) in enumerate(cases):
+            with self.subTest(content=content):
+                with patch.object(
+                    provider,
+                    "search",
+                    return_value=SearchOutcome(
+                        "found",
+                        (SearchResult("結果", "https://result.example/item", "説明"),),
+                        1,
+                    ),
+                ) as search:
+                    with patch(
+                        "agent_responder.urllib.request.urlopen",
+                        side_effect=[
+                            self.response(
+                                "要点\n検索語: site-query", eval_count=10
+                            ),
+                            self.response("確認結果です。"),
+                        ],
+                    ):
+                        result = self.controller.run_conversation_turn(
+                            content + f" #{index}", "deep_thinking"
+                        )
+                self.assertTrue(result.success, result.error_info)
+                search.assert_called_once_with(expected_query)
 
     def test_comparison_search_metadata_is_transient_and_deep_mode_only(self):
         search_query = "comparison-only-search"
