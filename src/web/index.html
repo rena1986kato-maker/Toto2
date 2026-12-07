@@ -31,6 +31,10 @@
     #status.error { color: #bd3e5b; }
     #history { display: flex; flex-direction: column; gap: 12px; }
     .turn { padding: 12px; border: 1px solid #d5e6f4; border-radius: 8px; overflow-wrap: anywhere; }
+    .comparison { padding: 12px; border: 1px solid #c9e2f5; border-radius: 8px; overflow-wrap: anywhere; }
+    .comparison-results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .comparison-result { padding: 10px; border: 1px solid #d5e6f4; border-radius: 8px; }
+    .comparison-result h4 { margin: 0 0 8px; }
     .turn h3 { margin: 0 0 8px; font-size: .9rem; color: #496884; }
     .message { white-space: pre-wrap; margin: 8px 0; }
     .speaker { font-weight: 700; }
@@ -42,6 +46,7 @@
       section { padding: 12px; }
       .row { align-items: stretch; flex-direction: column; }
       .row button { width: 100%; }
+      .comparison-results { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -70,6 +75,7 @@
         <textarea id="message" maxlength="20000" required placeholder="メッセージを入力してください"></textarea>
         <div class="row" style="margin-top: 10px">
           <button id="send" type="submit">送信</button>
+          <button id="compare" class="secondary" type="button">同じ履歴で両モードを比較</button>
           <button id="copy" class="secondary" type="button">表示中の会話をコピー</button>
         </div>
       </form>
@@ -79,14 +85,20 @@
       <h2>会話履歴（新しい順）</h2>
       <div id="history"><p class="empty">会話はまだありません。</p></div>
     </section>
+    <section aria-label="モード比較履歴">
+      <h2>保存済みモード比較（新しい順）</h2>
+      <div id="comparisons"><p class="empty">比較記録はまだありません。</p></div>
+    </section>
   </main>
   <script>
     const modeNames = { conversation: "会話重視", deep_thinking: "熟考重視" };
     const state = { conversationId: null, turns: [], busy: false };
     const conversationSelect = document.getElementById("conversation");
     const historyPanel = document.getElementById("history");
+    const comparisonsPanel = document.getElementById("comparisons");
     const statusLine = document.getElementById("status");
     const sendButton = document.getElementById("send");
+    const compareButton = document.getElementById("compare");
 
     function setStatus(message, failed = false) {
       statusLine.textContent = message;
@@ -133,6 +145,52 @@
       }
     }
 
+    function renderComparisons(comparisons) {
+      comparisonsPanel.replaceChildren();
+      if (!comparisons.length) {
+        textNode(comparisonsPanel, "p", "empty", "比較記録はまだありません。");
+        return;
+      }
+      for (const comparison of comparisons) {
+        const card = document.createElement("article");
+        card.className = "comparison";
+        textNode(card, "h3", "", `比較 · ${comparison.status} · ${comparison.started_at}`);
+        textNode(card, "div", "speaker", "共通の入力");
+        textNode(card, "p", "message", comparison.stimulus);
+        textNode(
+          card,
+          "p",
+          "notice",
+          `同一の送信前履歴 ${comparison.history_turn_ids.length}件を使用` +
+            (comparison.context_truncated_turns
+              ? `（コンテキスト予算により${comparison.context_truncated_turns}件を除外）`
+              : "")
+        );
+        const results = document.createElement("div");
+        results.className = "comparison-results";
+        for (const result of comparison.results) {
+          const resultCard = document.createElement("section");
+          resultCard.className = "comparison-result";
+          const mode = modeNames[result.ai_mode_id] || result.ai_mode_id;
+          textNode(resultCard, "h4", "", `${mode} · ${result.status}`);
+          if (result.response) {
+            textNode(resultCard, "p", "message", result.response);
+          }
+          if (result.status === "failed") {
+            textNode(
+              resultCard,
+              "p",
+              "error-text",
+              `${result.failed_stage || "処理"}で失敗: ${result.error_info || "詳細なし"}`
+            );
+          }
+          results.appendChild(resultCard);
+        }
+        card.appendChild(results);
+        comparisonsPanel.appendChild(card);
+      }
+    }
+
     async function refreshConversations(keepSelection = true) {
       const previous = keepSelection ? state.conversationId : null;
       const response = await fetch("/api/conversations");
@@ -159,10 +217,24 @@
       renderTurns(data.turns);
     }
 
+    async function loadComparisons() {
+      if (!state.conversationId) {
+        renderComparisons([]);
+        return;
+      }
+      const response = await fetch(
+        `/api/conversations/${encodeURIComponent(state.conversationId)}/comparisons`
+      );
+      if (!response.ok) throw new Error("比較履歴を取得できませんでした。");
+      const data = await response.json();
+      renderComparisons(data.comparisons);
+    }
+
     conversationSelect.addEventListener("change", async () => {
       state.conversationId = conversationSelect.value || null;
       try {
         await loadTurns();
+        await loadComparisons();
         setStatus("");
       } catch (error) {
         setStatus(error.message, true);
@@ -173,6 +245,7 @@
       state.conversationId = null;
       conversationSelect.value = "";
       renderTurns([]);
+      renderComparisons([]);
       setStatus("新しい会話を開始します。");
       document.getElementById("message").focus();
     });
@@ -187,6 +260,7 @@
       }
       state.busy = true;
       sendButton.disabled = true;
+      compareButton.disabled = true;
       setStatus("処理中です。Agentの応答を待っています。");
       try {
         const response = await fetch("/api/turn", {
@@ -217,6 +291,53 @@
       } finally {
         state.busy = false;
         sendButton.disabled = false;
+        compareButton.disabled = false;
+      }
+    });
+
+    compareButton.addEventListener("click", async () => {
+      if (state.busy) return;
+      const message = document.getElementById("message").value;
+      if (!message.trim()) {
+        setStatus("メッセージを入力してください。", true);
+        return;
+      }
+      state.busy = true;
+      sendButton.disabled = true;
+      compareButton.disabled = true;
+      setStatus("同じ送信前履歴を使って両モードを比較しています。");
+      try {
+        const response = await fetch("/api/compare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            conversation_id: state.conversationId,
+            content: message
+          })
+        });
+        const result = await response.json();
+        if (result.conversation_id) state.conversationId = result.conversation_id;
+        await refreshConversations();
+        conversationSelect.value = state.conversationId || "";
+        await loadTurns();
+        await loadComparisons();
+        if (!response.ok) {
+          setStatus(result.error || "比較処理に失敗しました。", true);
+        } else {
+          document.getElementById("message").value = "";
+          const messages = {
+            completed: "両モードの比較が完了し、専用記録に保存しました。",
+            partial: "一方のモードが失敗しました。結果を専用記録に保存しました。",
+            failed: "両モードが失敗しました。失敗情報を専用記録に保存しました。"
+          };
+          setStatus(messages[result.status] || "比較記録を保存しました。", result.status !== "completed");
+        }
+      } catch (error) {
+        setStatus(error.message || "サーバーに接続できません。", true);
+      } finally {
+        state.busy = false;
+        sendButton.disabled = false;
+        compareButton.disabled = false;
       }
     });
 
@@ -250,7 +371,12 @@
       }
     });
 
-    refreshConversations(false).then(loadTurns).catch(error => setStatus(error.message, true));
+    refreshConversations(false)
+      .then(async () => {
+        await loadTurns();
+        await loadComparisons();
+      })
+      .catch(error => setStatus(error.message, true));
   </script>
 </body>
 </html>

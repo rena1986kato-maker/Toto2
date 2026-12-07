@@ -8,7 +8,13 @@ from pathlib import Path
 from agent_manager import AgentManager
 from agent_responder import AgentResponder
 from conversation_manager import ConversationManager
-from models import AgentResponse, ExecutionEvent, ExecutionResult, Purpose
+from models import (
+    AgentResponse,
+    ConversationComparison,
+    ExecutionEvent,
+    ExecutionResult,
+    Purpose,
+)
 from observer import Observer
 from purpose_catalog_loader import register_purpose_catalog
 from purpose_selector import PurposeSelector
@@ -209,9 +215,8 @@ class ExperimentController:
                 current_conversation_id,
                 AgentResponder.HISTORY_TURN_LIMIT,
             )
-            purpose = self._purposes[AgentResponder.PURPOSE_ID]
             selected_history, truncated_turns = self.agent_responder.select_shared_history(
-                stimulus, purpose, history
+                stimulus, history
             )
             self.store.update_turn_context(turn_id, truncated_turns)
             self._notify(
@@ -231,7 +236,7 @@ class ExperimentController:
             agent_response, _ = self.agent_responder.respond_for_mode(
                 stimulus,
                 agents[0],
-                purpose,
+                self._purposes[AgentResponder.PURPOSE_ID],
                 selected_history,
                 ai_mode_id,
                 truncated_turns,
@@ -302,3 +307,112 @@ class ExperimentController:
             )
         finally:
             self._run_lock.release()
+
+    def run_mode_comparison(
+        self,
+        content: str,
+        conversation_id: str | None = None,
+    ) -> ConversationComparison:
+        if not self._prepared:
+            raise RuntimeError("Experiment preparation has not succeeded")
+        if not content.strip():
+            raise ValueError("Stimulus must not be empty or whitespace-only")
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("Another stimulus is already being processed")
+        try:
+            return self._run_mode_comparison_locked(content, conversation_id)
+        finally:
+            self._run_lock.release()
+
+    def _run_mode_comparison_locked(
+        self,
+        content: str,
+        conversation_id: str | None,
+    ) -> ConversationComparison:
+        current_conversation_id = conversation_id
+        comparison_id = None
+        stimulus = None
+        agents = ()
+        stage = "Conversation"
+        try:
+            if current_conversation_id is None:
+                conversation = self.conversation_manager.create_conversation()
+                current_conversation_id = conversation.conversation_id
+            else:
+                self.conversation_manager.get_conversation(current_conversation_id)
+
+            history = self.conversation_manager.get_llm_history(
+                current_conversation_id,
+                AgentResponder.HISTORY_TURN_LIMIT,
+            )
+            stage = "Stimulus"
+            comparison_id, stimulus = self.store.start_conversation_comparison(
+                current_conversation_id,
+                content,
+                (turn.turn_id for turn in history),
+                AgentResponder.MODE_PROMPT_IDS,
+                _utc_now(),
+            )
+
+            stage = "Agent"
+            agents = self.agent_manager.create_agents(
+                stimulus.stimulus_id,
+                (AgentResponder.PURPOSE_ID,),
+            )
+
+            stage = "Agent応答"
+            selected_history, truncated_turns = self.agent_responder.select_shared_history(
+                stimulus, history
+            )
+            self.store.update_comparison_context(
+                comparison_id,
+                (turn.turn_id for turn in selected_history),
+                truncated_turns,
+            )
+        except Exception as exc:
+            if comparison_id is None:
+                raise
+            error_info = f"{type(exc).__name__}: {exc}"
+            agent_id = agents[0].agent_id if agents else None
+            for ai_mode_id in AgentResponder.MODES:
+                self.store.fail_comparison_result(
+                    comparison_id,
+                    ai_mode_id,
+                    stage,
+                    error_info,
+                    _utc_now(),
+                    agent_id,
+                )
+            self.store.finish_conversation_comparison(comparison_id, _utc_now())
+            return self.conversation_manager.get_comparison(comparison_id)
+
+        for ai_mode_id in AgentResponder.MODES:
+            try:
+                response, _ = self.agent_responder.respond_for_mode(
+                    stimulus,
+                    agents[0],
+                    self._purposes[AgentResponder.PURPOSE_ID],
+                    selected_history,
+                    ai_mode_id,
+                    truncated_turns,
+                )
+            except Exception as exc:
+                self.store.fail_comparison_result(
+                    comparison_id,
+                    ai_mode_id,
+                    "Agent応答",
+                    f"{type(exc).__name__}: {exc}",
+                    _utc_now(),
+                    agents[0].agent_id,
+                )
+            else:
+                self.store.complete_comparison_result(
+                    comparison_id,
+                    ai_mode_id,
+                    agents[0],
+                    response.text,
+                    _utc_now(),
+                )
+
+        self.store.finish_conversation_comparison(comparison_id, _utc_now())
+        return self.conversation_manager.get_comparison(comparison_id)
