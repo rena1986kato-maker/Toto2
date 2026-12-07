@@ -118,6 +118,29 @@ class ConversationTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_conversation_prompt_contains_structured_role_and_response_guidance(self):
+        stimulus = Stimulus(100, "今回の入力", "2026-01-01T00:00:00Z")
+        prompt = AgentResponder._conversation_prompt(stimulus, ())
+
+        for section in (
+            "【1. 役割・目的】",
+            "【2. 入力情報】",
+            "【3. 情報の利用方針】",
+            "【4. 会話・応答の判断方針】",
+            "【5. 応答品質の基準】",
+            "【6. 優先順位・制約】",
+            "【7. 出力制御・文章表現】",
+        ):
+            with self.subTest(section=section):
+                self.assertIn(section, prompt)
+
+        self.assertIn("利用者の相談相手です", prompt)
+        self.assertIn("会話履歴は、同じConversation内で完了した過去", prompt)
+        self.assertIn("丁寧な標準語", prompt)
+        self.assertIn("簡潔さを優先して回答内容を省略したり曖昧にしたりしない", prompt)
+        self.assertIn("今回のStimulus", prompt)
+        self.assertIn("今回の入力への返答だけを出力してください", prompt)
+
     def test_conversation_mode_uses_one_call_p000_and_survives_restart(self):
         calls = []
 
@@ -130,8 +153,8 @@ class ConversationTests(unittest.TestCase):
             self.assertFalse(payload["think"])
             self.assertNotIn("P000", payload["prompt"])
             self.assertNotIn("分からないことを整理する", payload["prompt"])
-            self.assertIn("不確かな事実や固有名詞の意味を創作せず", payload["prompt"])
-            self.assertIn("誤りを指摘されたら認めて訂正", payload["prompt"])
+            self.assertIn("不確かな事実や固有名詞の意味を創作しないでください", payload["prompt"])
+            self.assertIn("誤りを指摘された場合は、内容を確認して誤りを認め、適切に訂正してください", payload["prompt"])
             return self.response("会話を続ける返答です。")
 
         self.controller.selector.select = lambda *_: self.fail("PurposeSelector must not run")
