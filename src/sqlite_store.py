@@ -1,11 +1,12 @@
 """SQLite write transactions for Phase 1."""
 
 import logging
+import json
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from models import Agent, Conversation, Purpose, Stimulus
 from sqlite_data_logger import SQLiteDataLogger
@@ -30,7 +31,7 @@ def create_experiment_database_path(project_root: Path | None = None) -> Path:
 
 
 class SQLiteStore:
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(
         self,
@@ -271,6 +272,47 @@ class SQLiteStore:
                     "ON conversation_message(turn_id, sequence_no)"
                 )
                 connection.execute("PRAGMA user_version = 1")
+            if version < 2:
+                connection.execute(
+                    """CREATE TABLE conversation_comparison (
+                        comparison_id TEXT PRIMARY KEY,
+                        conversation_id TEXT NOT NULL
+                            REFERENCES conversation(conversation_id),
+                        stimulus_id INTEGER NOT NULL REFERENCES stimulus(stimulus_id),
+                        history_turn_ids_json TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (
+                            status IN ('processing', 'completed', 'partial', 'failed')
+                        ),
+                        started_at TEXT NOT NULL,
+                        completed_at TEXT,
+                        context_truncated_turns INTEGER NOT NULL DEFAULT 0
+                            CHECK (context_truncated_turns >= 0)
+                    )"""
+                )
+                connection.execute(
+                    """CREATE TABLE conversation_comparison_result (
+                        comparison_id TEXT NOT NULL
+                            REFERENCES conversation_comparison(comparison_id),
+                        ai_mode_id TEXT NOT NULL CHECK (
+                            ai_mode_id IN ('conversation', 'deep_thinking')
+                        ),
+                        prompt_id TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (
+                            status IN ('processing', 'completed', 'failed')
+                        ),
+                        response_text TEXT,
+                        agent_id INTEGER REFERENCES agent(agent_id),
+                        failed_stage TEXT,
+                        error_info TEXT,
+                        completed_at TEXT,
+                        PRIMARY KEY (comparison_id, ai_mode_id)
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX conversation_comparison_history "
+                    "ON conversation_comparison(conversation_id, started_at)"
+                )
+                connection.execute("PRAGMA user_version = 2")
             connection.commit()
         except Exception:
             connection.rollback()
@@ -436,6 +478,216 @@ class SQLiteStore:
             connection.close()
         self._flush_write_events(pending_events)
         return turn_rows[0][0], turn_number, stimulus
+
+    def start_conversation_comparison(
+        self,
+        conversation_id: str,
+        content: str,
+        history_turn_ids: Iterable[int],
+        mode_prompt_ids: Mapping[str, str],
+        started_at: str,
+    ) -> tuple[str, Stimulus]:
+        if set(mode_prompt_ids) != {"conversation", "deep_thinking"}:
+            raise ValueError("A comparison requires a prompt ID for each AI mode")
+        history_ids = tuple(history_turn_ids)
+        if any(turn_id <= 0 for turn_id in history_ids) or len(set(history_ids)) != len(history_ids):
+            raise ValueError("Comparison history must contain unique positive turn IDs")
+
+        comparison_id = str(uuid.uuid4())
+        connection = self._connect()
+        pending_events: list[
+            tuple[str, tuple[str, ...], list[dict[str, object]]]
+        ] = []
+        try:
+            self._begin(connection)
+            if not self._select_records(
+                connection,
+                "SELECT 1 FROM conversation WHERE conversation_id = ?",
+                (conversation_id,),
+                ("conversation",),
+            ):
+                raise LookupError(f"Conversation not found: {conversation_id}")
+            if history_ids:
+                placeholders = ", ".join("?" for _ in history_ids)
+                rows = self._select_records(
+                    connection,
+                    "SELECT turn_id FROM conversation_turn "
+                    "WHERE conversation_id = ? AND status = 'completed' "
+                    f"AND turn_id IN ({placeholders})",
+                    (conversation_id, *history_ids),
+                    ("conversation_turn",),
+                )
+                if {row[0] for row in rows} != set(history_ids):
+                    raise ValueError(
+                        "Comparison history must reference completed turns "
+                        "from the selected conversation"
+                    )
+
+            stimulus_rows = self._execute_write(
+                connection,
+                "INSERT INTO stimulus (content, input_at) VALUES (?, ?)",
+                (content, started_at),
+                "INSERT",
+                ("stimulus",),
+                pending_events,
+            )
+            stimulus = Stimulus(stimulus_rows[0][0], content, started_at)
+            self._execute_write(
+                connection,
+                """INSERT INTO conversation_comparison (
+                    comparison_id, conversation_id, stimulus_id, history_turn_ids_json,
+                    status, started_at
+                ) VALUES (?, ?, ?, ?, 'processing', ?)""",
+                (
+                    comparison_id,
+                    conversation_id,
+                    stimulus.stimulus_id,
+                    json.dumps(history_ids),
+                    started_at,
+                ),
+                "INSERT",
+                ("conversation_comparison",),
+                pending_events,
+            )
+            for mode_id, prompt_id in mode_prompt_ids.items():
+                self._execute_write(
+                    connection,
+                    """INSERT INTO conversation_comparison_result (
+                        comparison_id, ai_mode_id, prompt_id, status
+                    ) VALUES (?, ?, ?, 'processing')""",
+                    (comparison_id, mode_id, prompt_id),
+                    "INSERT",
+                    ("conversation_comparison_result",),
+                    pending_events,
+                )
+            self._execute_write(
+                connection,
+                "UPDATE conversation SET updated_at = ? WHERE conversation_id = ?",
+                (started_at, conversation_id),
+                "UPDATE",
+                ("conversation",),
+                pending_events,
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+        self._flush_write_events(pending_events)
+        return comparison_id, stimulus
+
+    def update_comparison_context(
+        self,
+        comparison_id: str,
+        history_turn_ids: Iterable[int],
+        truncated_turns: int,
+    ) -> None:
+        history_ids = tuple(history_turn_ids)
+        if truncated_turns < 0:
+            raise ValueError("Truncated turn count must not be negative")
+        if any(turn_id <= 0 for turn_id in history_ids) or len(set(history_ids)) != len(history_ids):
+            raise ValueError("Comparison history must contain unique positive turn IDs")
+        self.execute_write(
+            """UPDATE conversation_comparison
+            SET history_turn_ids_json = ?, context_truncated_turns = ?
+            WHERE comparison_id = ? AND status = 'processing'""",
+            (json.dumps(history_ids), truncated_turns, comparison_id),
+            table_names="conversation_comparison",
+        )
+        if not self.select(
+            "SELECT 1 FROM conversation_comparison "
+            "WHERE comparison_id = ? AND status = 'processing'",
+            (comparison_id,),
+            table_names="conversation_comparison",
+        ):
+            raise LookupError(f"Processing comparison not found: {comparison_id}")
+
+    def complete_comparison_result(
+        self,
+        comparison_id: str,
+        ai_mode_id: str,
+        agent: Agent,
+        response_text: str,
+        completed_at: str,
+    ) -> None:
+        rows = self.execute_write(
+            """UPDATE conversation_comparison_result
+            SET status = 'completed', response_text = ?, agent_id = ?, completed_at = ?
+            WHERE comparison_id = ? AND ai_mode_id = ? AND status = 'processing'""",
+            (response_text, agent.agent_id, completed_at, comparison_id, ai_mode_id),
+            table_names="conversation_comparison_result",
+        )
+        if len(rows) != 1:
+            raise LookupError(
+                f"Processing comparison result not found: {comparison_id}/{ai_mode_id}"
+            )
+
+    def fail_comparison_result(
+        self,
+        comparison_id: str,
+        ai_mode_id: str,
+        failed_stage: str,
+        error_info: str,
+        failed_at: str,
+        agent_id: int | None = None,
+    ) -> None:
+        rows = self.execute_write(
+            """UPDATE conversation_comparison_result
+            SET status = 'failed', failed_stage = ?, error_info = ?,
+                agent_id = ?, completed_at = ?
+            WHERE comparison_id = ? AND ai_mode_id = ? AND status = 'processing'""",
+            (
+                failed_stage,
+                error_info,
+                agent_id,
+                failed_at,
+                comparison_id,
+                ai_mode_id,
+            ),
+            table_names="conversation_comparison_result",
+        )
+        if len(rows) == 1:
+            return
+        if self.select(
+            "SELECT 1 FROM conversation_comparison_result "
+            "WHERE comparison_id = ? AND ai_mode_id = ?",
+            (comparison_id, ai_mode_id),
+            table_names="conversation_comparison_result",
+        ):
+            return
+        raise LookupError(
+            f"Comparison result not found: {comparison_id}/{ai_mode_id}"
+        )
+
+    def finish_conversation_comparison(
+        self,
+        comparison_id: str,
+        completed_at: str,
+    ) -> None:
+        rows = self.select(
+            "SELECT status FROM conversation_comparison_result WHERE comparison_id = ?",
+            (comparison_id,),
+            table_names="conversation_comparison_result",
+        )
+        statuses = [row[0] for row in rows]
+        if len(statuses) != 2 or any(status == "processing" for status in statuses):
+            raise RuntimeError(f"Comparison results are not all terminal: {comparison_id}")
+        if all(status == "completed" for status in statuses):
+            status = "completed"
+        elif any(status == "completed" for status in statuses):
+            status = "partial"
+        else:
+            status = "failed"
+        updated = self.execute_write(
+            """UPDATE conversation_comparison
+            SET status = ?, completed_at = ?
+            WHERE comparison_id = ? AND status = 'processing'""",
+            (status, completed_at, comparison_id),
+            table_names="conversation_comparison",
+        )
+        if len(updated) != 1:
+            raise LookupError(f"Processing comparison not found: {comparison_id}")
 
     def update_turn_context(self, turn_id: int, truncated_turns: int) -> None:
         connection = self._connect()

@@ -68,6 +68,31 @@ class ConversationTurn:
 
 
 @dataclass(frozen=True)
+class ComparisonModeResult:
+    ai_mode_id: str
+    prompt_id: str
+    status: str
+    response_text: str | None = None
+    agent_id: int | None = None
+    failed_stage: str | None = None
+    error_info: str | None = None
+    completed_at: str | None = None
+
+
+@dataclass(frozen=True)
+class ConversationComparison:
+    comparison_id: str
+    conversation_id: str
+    stimulus: Stimulus
+    history_turn_ids: tuple[int, ...]
+    status: str
+    started_at: str
+    completed_at: str | None = None
+    context_truncated_turns: int = 0
+    results: tuple[ComparisonModeResult, ...] = ()
+
+
+@dataclass(frozen=True)
 class ExecutionEvent:
     run_id: str
     status: str

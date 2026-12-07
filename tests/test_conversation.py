@@ -63,7 +63,7 @@ class ConversationTests(unittest.TestCase):
         self.store.register_purposes(self.purposes)
         connection = sqlite3.connect(self.database_path)
         try:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM purpose").fetchone()[0], 6)
             tables = {
                 row[0]
@@ -72,7 +72,14 @@ class ConversationTests(unittest.TestCase):
                 )
             }
             self.assertTrue(
-                {"conversation", "conversation_turn", "conversation_message"} <= tables
+                {
+                    "conversation",
+                    "conversation_turn",
+                    "conversation_message",
+                    "conversation_comparison",
+                    "conversation_comparison_result",
+                }
+                <= tables
             )
         finally:
             connection.close()
@@ -81,6 +88,33 @@ class ConversationTests(unittest.TestCase):
         changed_catalog[0] = Purpose("P000", "違う定義", "定義の不一致")
         with self.assertRaisesRegex(ValueError, "definitions differ"):
             self.store.register_purposes(changed_catalog)
+
+    def test_schema_v1_upgrade_preserves_conversation_data(self):
+        conversation = self.conversations.create_conversation()
+        self._seed_completed_turn(
+            conversation.conversation_id, 1, "移行前の入力", "移行前の応答"
+        )
+        connection = sqlite3.connect(self.database_path)
+        try:
+            connection.execute("DROP TABLE conversation_comparison_result")
+            connection.execute("DROP TABLE conversation_comparison")
+            connection.execute("PRAGMA user_version = 1")
+            connection.commit()
+        finally:
+            connection.close()
+
+        self.store.migrate()
+        turns = self.conversations.get_turns(conversation.conversation_id)
+        self.assertEqual(turns[0].stimulus.content, "移行前の入力")
+        self.assertEqual(turns[0].response_text, "移行前の応答")
+        connection = sqlite3.connect(self.database_path)
+        try:
+            self.assertEqual(
+                connection.execute("PRAGMA user_version").fetchone()[0],
+                2,
+            )
+        finally:
+            connection.close()
 
     def test_conversation_mode_uses_one_call_p000_and_survives_restart(self):
         calls = []
@@ -92,7 +126,10 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual(payload["model"], "qwen3.5:4b")
             self.assertFalse(payload["stream"])
             self.assertFalse(payload["think"])
-            self.assertIn("P000", payload["prompt"])
+            self.assertNotIn("P000", payload["prompt"])
+            self.assertNotIn("分からないことを整理する", payload["prompt"])
+            self.assertIn("不確かな事実や固有名詞の意味を創作せず", payload["prompt"])
+            self.assertIn("誤りを指摘されたら認めて訂正", payload["prompt"])
             return self.response("会話を続ける返答です。")
 
         self.controller.selector.select = lambda *_: self.fail("PurposeSelector must not run")
@@ -166,9 +203,13 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         for call in calls:
             prompt = call["prompt"]
+            self.assertNotIn("P000", prompt)
+            self.assertNotIn("分からないことを整理する", prompt)
             self.assertIn("最初の利用者メッセージ", prompt)
             self.assertIn("前のAgent応答です。", prompt)
             self.assertIn("次の利用者メッセージ", prompt)
+        self.assertIn("会話で確認できる事実と推論の区別", calls[0]["prompt"])
+        self.assertIn("固有名詞", calls[1]["prompt"])
         self.assertEqual(result.agents[0].purpose_id, "P000")
         self.assertEqual(result.agent_response.text, "整理した最終回答です。")
 
@@ -252,6 +293,91 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(latest.context_truncated_turns, result.context_truncated_turns)
         self.assertEqual(len(self.conversations.get_llm_history(conversation.conversation_id)), 2)
 
+    def test_mode_comparison_persists_both_results_without_changing_normal_history(self):
+        with patch(
+            "agent_responder.urllib.request.urlopen",
+            return_value=self.response("比較前の応答"),
+        ):
+            previous = self.controller.run_conversation_turn(
+                "比較前の入力", "conversation"
+            )
+        self.assertTrue(previous.success, previous.error_info)
+
+        calls = []
+
+        def fake_urlopen(request, timeout):
+            payload = json.loads(request.data.decode("utf-8"))
+            calls.append(payload["prompt"])
+            if "意図・背景" in payload["prompt"]:
+                return self.response("意図: 同じ履歴を使う。", eval_count=8)
+            if "回答用の整理要点" in payload["prompt"]:
+                return self.response("熟考比較の回答")
+            return self.response("会話比較の回答")
+
+        with patch("agent_responder.urllib.request.urlopen", side_effect=fake_urlopen):
+            comparison = self.controller.run_mode_comparison(
+                "比較する入力", previous.conversation_id
+            )
+
+        self.assertEqual(comparison.status, "completed")
+        self.assertEqual(comparison.history_turn_ids, (previous.turn_id,))
+        self.assertEqual(
+            [result.ai_mode_id for result in comparison.results],
+            ["conversation", "deep_thinking"],
+        )
+        self.assertEqual(
+            [result.response_text for result in comparison.results],
+            ["会話比較の回答", "熟考比較の回答"],
+        )
+        self.assertEqual(len(calls), 3)
+        for prompt in calls:
+            self.assertIn("比較前の入力", prompt)
+            self.assertIn("比較前の応答", prompt)
+            self.assertIn("比較する入力", prompt)
+        self.assertEqual(len(self.conversations.get_turns(previous.conversation_id)), 1)
+        self.assertEqual(len(self.conversations.get_llm_history(previous.conversation_id)), 1)
+        self.assertEqual(
+            self.conversations.get_comparisons(previous.conversation_id)[0],
+            comparison,
+        )
+
+        later_prompts = []
+
+        def later_urlopen(request, timeout):
+            later_prompts.append(json.loads(request.data.decode("utf-8"))["prompt"])
+            return self.response("通常会話の次の回答")
+
+        with patch("agent_responder.urllib.request.urlopen", side_effect=later_urlopen):
+            later_turn = self.controller.run_conversation_turn(
+                "比較後の通常入力", "conversation", previous.conversation_id
+            )
+        self.assertTrue(later_turn.success, later_turn.error_info)
+        self.assertEqual(len(later_prompts), 1)
+        self.assertIn("比較前の入力", later_prompts[0])
+        self.assertNotIn("比較する入力", later_prompts[0])
+        self.assertNotIn("会話比較の回答", later_prompts[0])
+        self.assertNotIn("熟考比較の回答", later_prompts[0])
+
+    def test_mode_comparison_persists_partial_failure_and_continues_other_mode(self):
+        calls = []
+
+        def fake_urlopen(request, timeout):
+            calls.append(json.loads(request.data.decode("utf-8"))["prompt"])
+            if len(calls) == 1:
+                raise URLError("connection refused")
+            if len(calls) == 2:
+                return self.response("意図: 比較は続行。", eval_count=8)
+            return self.response("熟考側は成功")
+
+        with patch("agent_responder.urllib.request.urlopen", side_effect=fake_urlopen):
+            comparison = self.controller.run_mode_comparison("片側失敗")
+
+        self.assertEqual(comparison.status, "partial")
+        self.assertEqual([result.status for result in comparison.results], ["failed", "completed"])
+        self.assertIn("Could not connect to Ollama", comparison.results[0].error_info)
+        self.assertEqual(comparison.results[1].response_text, "熟考側は成功")
+        self.assertEqual(len(calls), 3)
+
     def test_llm_failure_persists_failed_turn_and_user_input(self):
         with patch(
             "agent_responder.urllib.request.urlopen",
@@ -269,7 +395,6 @@ class ConversationTests(unittest.TestCase):
 
     def test_responder_keeps_the_same_prepared_history_for_both_modes(self):
         stimulus = Stimulus(100, "今回の入力", "2026-01-01T00:00:00Z")
-        purpose = next(purpose for purpose in self.purposes if purpose.purpose_id == "P000")
         history = tuple(
             ConversationTurn(
                 turn_id=index,
@@ -287,7 +412,7 @@ class ConversationTests(unittest.TestCase):
             for index in range(1, 11)
         )
         responder = AgentResponder(context_length=4096)
-        selected, omitted = responder.select_shared_history(stimulus, purpose, history)
+        selected, omitted = responder.select_shared_history(stimulus, history)
         self.assertGreater(omitted, 0)
         self.assertEqual(selected, history[omitted:])
         self.assertEqual(selected[-1].turn_number, 10)
@@ -304,6 +429,7 @@ class ConversationTests(unittest.TestCase):
                 page = response.read().decode("utf-8")
             self.assertIn("AIモード", page)
             self.assertIn("表示中の会話をコピー", page)
+            self.assertIn("同じ履歴で両モードを比較", page)
             self.assertIn("viewport", page)
 
             with urlopen(base_url + "/favicon.ico", timeout=3) as response:
@@ -354,6 +480,46 @@ class ConversationTests(unittest.TestCase):
                 turns = json.loads(response.read().decode("utf-8"))["turns"]
             self.assertEqual(turns[0]["stimulus"], "HTTP経由の入力")
             self.assertEqual(turns[0]["response"], "HTTP経由の応答です。")
+
+            compare_request = Request(
+                base_url + "/api/compare",
+                data=json.dumps(
+                    {
+                        "content": "HTTP比較入力",
+                        "conversation_id": result["conversation_id"],
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with patch(
+                "agent_responder.urllib.request.urlopen",
+                side_effect=[
+                    self.response("HTTP比較の会話回答"),
+                    self.response("意図: HTTP比較。", eval_count=8),
+                    self.response("HTTP比較の熟考回答"),
+                ],
+            ):
+                with urlopen(compare_request, timeout=3) as response:
+                    comparison = json.loads(response.read().decode("utf-8"))
+            self.assertTrue(comparison["success"])
+            self.assertEqual(comparison["status"], "completed")
+            self.assertEqual(
+                [item["ai_mode_id"] for item in comparison["results"]],
+                ["conversation", "deep_thinking"],
+            )
+            comparisons_url = (
+                base_url
+                + f"/api/conversations/{result['conversation_id']}/comparisons"
+            )
+            with urlopen(comparisons_url, timeout=3) as response:
+                saved_comparisons = json.loads(response.read().decode("utf-8"))["comparisons"]
+            self.assertEqual(len(saved_comparisons), 1)
+            self.assertEqual(saved_comparisons[0]["stimulus"], "HTTP比較入力")
+            with urlopen(turns_url, timeout=3) as response:
+                turns_after_comparison = json.loads(response.read().decode("utf-8"))["turns"]
+            self.assertEqual(len(turns_after_comparison), 1)
         finally:
             server.shutdown()
             server.server_close()

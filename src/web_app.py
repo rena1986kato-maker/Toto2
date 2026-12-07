@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from experiment_controller import ExperimentController
+from models import ConversationComparison
 
 
 MAX_REQUEST_BYTES = 1_000_000
@@ -33,6 +34,32 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
 
     def _send_error(self, status: int, message: str) -> None:
         self._send_json(status, {"error": message})
+
+    @staticmethod
+    def _comparison_json(comparison: ConversationComparison) -> dict[str, object]:
+        return {
+            "comparison_id": comparison.comparison_id,
+            "conversation_id": comparison.conversation_id,
+            "stimulus": comparison.stimulus.content,
+            "status": comparison.status,
+            "started_at": comparison.started_at,
+            "completed_at": comparison.completed_at,
+            "history_turn_ids": list(comparison.history_turn_ids),
+            "context_truncated_turns": comparison.context_truncated_turns,
+            "results": [
+                {
+                    "ai_mode_id": result.ai_mode_id,
+                    "prompt_id": result.prompt_id,
+                    "status": result.status,
+                    "response": result.response_text,
+                    "agent_id": result.agent_id,
+                    "failed_stage": result.failed_stage,
+                    "error_info": result.error_info,
+                    "completed_at": result.completed_at,
+                }
+                for result in comparison.results
+            ],
+        }
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
@@ -103,10 +130,28 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        comparison_suffix = "/comparisons"
+        if path.startswith(prefix) and path.endswith(comparison_suffix):
+            conversation_id = unquote(path[len(prefix):-len(comparison_suffix)])
+            try:
+                self.controller.conversation_manager.get_conversation(conversation_id)
+                comparisons = self.controller.conversation_manager.get_comparisons(
+                    conversation_id,
+                    limit=HISTORY_DISPLAY_LIMIT,
+                )
+            except LookupError as exc:
+                self._send_error(404, str(exc))
+                return
+            self._send_json(
+                200,
+                {"comparisons": [self._comparison_json(item) for item in comparisons]},
+            )
+            return
         self._send_error(404, "Not found")
 
     def do_POST(self) -> None:
-        if urlsplit(self.path).path != "/api/turn":
+        path = urlsplit(self.path).path
+        if path not in {"/api/turn", "/api/compare"}:
             self._send_error(404, "Not found")
             return
         if self.headers.get_content_type() != "application/json":
@@ -131,11 +176,33 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
         content = payload.get("content")
         ai_mode_id = payload.get("ai_mode_id")
         conversation_id = payload.get("conversation_id")
-        if not isinstance(content, str) or not isinstance(ai_mode_id, str):
-            self._send_error(400, "content and ai_mode_id must be strings")
+        if not isinstance(content, str):
+            self._send_error(400, "content must be a string")
+            return
+        if path == "/api/turn" and not isinstance(ai_mode_id, str):
+            self._send_error(400, "ai_mode_id must be a string")
             return
         if conversation_id is not None and not isinstance(conversation_id, str):
             self._send_error(400, "conversation_id must be a string or null")
+            return
+        if path == "/api/compare":
+            try:
+                comparison = self.controller.run_mode_comparison(
+                    content,
+                    conversation_id,
+                )
+            except ValueError as exc:
+                self._send_error(400, str(exc))
+                return
+            except LookupError as exc:
+                self._send_error(404, str(exc))
+                return
+            except RuntimeError as exc:
+                self._send_error(409, str(exc))
+                return
+            payload = self._comparison_json(comparison)
+            payload["success"] = comparison.status == "completed"
+            self._send_json(200, payload)
             return
         try:
             result = self.controller.run_conversation_turn(
