@@ -19,6 +19,7 @@ from models import (
     ExecutionResult,
     Purpose,
     SearchMetadata,
+    Stimulus,
 )
 from observer import Observer
 from purpose_catalog_loader import register_purpose_catalog
@@ -339,7 +340,11 @@ class ExperimentController:
                 AgentResponder.HISTORY_TURN_LIMIT,
             )
             selected_history, truncated_turns = self.agent_responder.select_shared_history(
-                stimulus, history
+                stimulus,
+                history,
+                evaluation_enabled=(
+                    ai_mode_id == "conversation" and evaluation_enabled
+                ),
             )
             self.store.update_turn_context(turn_id, truncated_turns)
             self._notify(

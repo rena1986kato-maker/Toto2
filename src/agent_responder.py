@@ -641,11 +641,70 @@ class AgentResponder:
             return EvaluationResult("evaluation_unusable", reason="NGの必須項目が不足しています")
         return EvaluationResult("ng", tuple(issues), tuple(instructions))
 
+    def _placeholder_text(self, tokens: int) -> str:
+        """ASCII text whose estimated size is about ``tokens`` (same technique as the analysis placeholder)."""
+        return "A" * int((tokens - 32) / 1.2 * 3)
+
+    def _fits_context(self, prompt: str, output_reserve: int) -> bool:
+        return self._estimate_tokens(prompt) + output_reserve <= self.context_length
+
+    def _budget_failure_reason(self, stage: str, prompt: str, output_reserve: int) -> str:
+        return (
+            f"context_budget:{stage} "
+            f"(prompt~{self._estimate_tokens(prompt)} + reserve {output_reserve} "
+            f"> context {self.context_length})"
+        )
+
+    def _evaluation_worst_case_prompts(
+        self,
+        stimulus: Stimulus,
+        candidate: tuple[ConversationTurn, ...],
+    ) -> tuple[tuple[str, int], ...]:
+        """Worst-case (prompt, output reserve) pairs for the evaluation steps.
+
+        The initial answer and the corrected answer are represented by a placeholder of the
+        final-response reserve, and the evaluation result passed to the correction prompt by a
+        placeholder of the evaluation output cap. The initial evaluation and the re-evaluation
+        use the same prompt shape, so one entry covers both. The exact prompts are checked again
+        at run time in ``respond_for_mode``.
+        """
+        answer = self._placeholder_text(self.FINAL_RESPONSE_RESERVE)
+        evaluation_result = EvaluationResult(
+            "ng",
+            (
+                EvaluationIssue(
+                    "意図への適合",
+                    self._placeholder_text(self.EVALUATION_MAX_OUTPUT_TOKENS),
+                    "",
+                    "",
+                ),
+            ),
+            (CorrectionInstruction("", ""),),
+        )
+        return (
+            (
+                self._evaluation_prompt(stimulus, candidate, answer),
+                self.EVALUATION_MAX_OUTPUT_TOKENS,
+            ),
+            (
+                self._correction_prompt(stimulus, candidate, answer, evaluation_result),
+                self.CORRECTION_MAX_OUTPUT_TOKENS,
+            ),
+        )
+
     def select_shared_history(
         self,
         stimulus: Stimulus,
         history: tuple[ConversationTurn, ...],
+        evaluation_enabled: bool = False,
     ) -> tuple[tuple[ConversationTurn, ...], int]:
+        """Select the newest history that fits every prompt the turn may need.
+
+        With ``evaluation_enabled`` the evaluation and correction prompts must fit as well.
+        If they cannot fit even without history, the selection falls back to the budget for
+        answer generation only; ``respond_for_mode`` then skips the evaluation steps that do
+        not fit and returns the initial answer.
+        """
         if self.context_length <= self.FINAL_RESPONSE_RESERVE + self.ANALYSIS_RESPONSE_RESERVE:
             raise AgentResponseError(
                 f"Ollama context length {self.context_length} is too small for reserved output space"
@@ -653,8 +712,8 @@ class AgentResponder:
         analysis_placeholder = "A" * int(
             (self.ANALYSIS_RESPONSE_RESERVE - 32) / 1.2 * 3
         )
-        for omitted in range(len(history) + 1):
-            candidate = history[omitted:]
+
+        def base_fits(candidate: tuple[ConversationTurn, ...]) -> bool:
             prompts = (
                 self._conversation_prompt(stimulus, candidate),
                 self._deep_analysis_prompt(
@@ -663,11 +722,25 @@ class AgentResponder:
                 self._deep_final_prompt(stimulus, candidate, analysis_placeholder),
             )
             estimates = tuple(self._estimate_tokens(prompt) for prompt in prompts)
-            if (
+            return (
                 estimates[0] + self.FINAL_RESPONSE_RESERVE <= self.context_length
                 and estimates[1] + self.ANALYSIS_RESPONSE_RESERVE <= self.context_length
                 and estimates[2] + self.FINAL_RESPONSE_RESERVE <= self.context_length
-            ):
+            )
+
+        if evaluation_enabled:
+            for omitted in range(len(history) + 1):
+                candidate = history[omitted:]
+                if base_fits(candidate) and all(
+                    self._fits_context(prompt, reserve)
+                    for prompt, reserve in self._evaluation_worst_case_prompts(
+                        stimulus, candidate
+                    )
+                ):
+                    return candidate, omitted
+        for omitted in range(len(history) + 1):
+            candidate = history[omitted:]
+            if base_fits(candidate):
                 return candidate, omitted
         raise AgentResponseError(
             "The current Stimulus and fixed prompts exceed the configured Ollama context length "
@@ -716,82 +789,119 @@ class AgentResponder:
                 re_evaluation = None
                 final_source = "initial"
                 failure_reason = None
+                skipped_initial_evaluation = False
                 try:
-                    call_count += 1
-                    initial_evaluation_raw = self._request_llm(
-                        self._evaluation_prompt(stimulus, history, initial_answer),
-                        num_predict=self.EVALUATION_MAX_OUTPUT_TOKENS,
-                        use_conversation_options=True,
+                    initial_evaluation_prompt = self._evaluation_prompt(
+                        stimulus, history, initial_answer
                     )
-                    initial_evaluation = self._parse_evaluation(initial_evaluation_raw)
-                    if initial_evaluation.status == "ok":
-                        final_source = "initial"
-                        failure_reason = None
-                    elif initial_evaluation.status == "evaluation_unusable":
-                        final_source = "initial"
-                        failure_reason = initial_evaluation.reason
+                    if not self._fits_context(
+                        initial_evaluation_prompt, self.EVALUATION_MAX_OUTPUT_TOKENS
+                    ):
+                        # The evaluation prompt does not fit: keep the initial answer.
+                        skipped_initial_evaluation = True
+                        failure_reason = self._budget_failure_reason(
+                            "evaluation",
+                            initial_evaluation_prompt,
+                            self.EVALUATION_MAX_OUTPUT_TOKENS,
+                        )
                     else:
-                        correction_performed = True
-                        try:
-                            call_count += 1
-                            corrected_text = self._request_llm(
-                                self._correction_prompt(
-                                    stimulus,
-                                    history,
-                                    initial_answer,
-                                    initial_evaluation,
-                                ),
-                                num_predict=self.CORRECTION_MAX_OUTPUT_TOKENS,
-                                use_conversation_options=True,
+                        call_count += 1
+                        initial_evaluation_raw = self._request_llm(
+                            initial_evaluation_prompt,
+                            num_predict=self.EVALUATION_MAX_OUTPUT_TOKENS,
+                            use_conversation_options=True,
+                        )
+                        initial_evaluation = self._parse_evaluation(initial_evaluation_raw)
+                        if initial_evaluation.status == "ok":
+                            final_source = "initial"
+                            failure_reason = None
+                        elif initial_evaluation.status == "evaluation_unusable":
+                            final_source = "initial"
+                            failure_reason = initial_evaluation.reason
+                        else:
+                            correction_prompt = self._correction_prompt(
+                                stimulus,
+                                history,
+                                initial_answer,
+                                initial_evaluation,
                             )
-                            response_text = corrected_text
-                            try:
-                                call_count += 1
-                                re_evaluation_raw = self._request_llm(
-                                    self._evaluation_prompt(
+                            if not self._fits_context(
+                                correction_prompt, self.CORRECTION_MAX_OUTPUT_TOKENS
+                            ):
+                                # Evaluated NG, but the correction prompt does not fit.
+                                final_source = "initial"
+                                failure_reason = self._budget_failure_reason(
+                                    "correction",
+                                    correction_prompt,
+                                    self.CORRECTION_MAX_OUTPUT_TOKENS,
+                                )
+                            else:
+                                correction_performed = True
+                                try:
+                                    call_count += 1
+                                    corrected_text = self._request_llm(
+                                        correction_prompt,
+                                        num_predict=self.CORRECTION_MAX_OUTPUT_TOKENS,
+                                        use_conversation_options=True,
+                                    )
+                                    response_text = corrected_text
+                                    re_evaluation_prompt = self._evaluation_prompt(
                                         stimulus,
                                         history,
                                         corrected_text,
-                                    ),
-                                    num_predict=self.EVALUATION_MAX_OUTPUT_TOKENS,
-                                    use_conversation_options=True,
-                                )
-                                re_evaluation = self._parse_evaluation(
-                                    re_evaluation_raw
-                                )
-                                if re_evaluation.status == "ok":
-                                    final_source = "corrected"
-                                elif re_evaluation.status == "ng":
-                                    final_source = "corrected_tentative"
-                                else:
+                                    )
+                                    if not self._fits_context(
+                                        re_evaluation_prompt,
+                                        self.EVALUATION_MAX_OUTPUT_TOKENS,
+                                    ):
+                                        # The correction cannot be re-evaluated: same handling as
+                                        # an unusable re-evaluation (initial answer is returned).
+                                        response_text = initial_answer
+                                        final_source = "initial"
+                                        failure_reason = self._budget_failure_reason(
+                                            "re_evaluation",
+                                            re_evaluation_prompt,
+                                            self.EVALUATION_MAX_OUTPUT_TOKENS,
+                                        )
+                                    else:
+                                        try:
+                                            call_count += 1
+                                            re_evaluation_raw = self._request_llm(
+                                                re_evaluation_prompt,
+                                                num_predict=self.EVALUATION_MAX_OUTPUT_TOKENS,
+                                                use_conversation_options=True,
+                                            )
+                                            re_evaluation = self._parse_evaluation(
+                                                re_evaluation_raw
+                                            )
+                                            if re_evaluation.status == "ok":
+                                                final_source = "corrected"
+                                            elif re_evaluation.status == "ng":
+                                                final_source = "corrected_tentative"
+                                            else:
+                                                response_text = initial_answer
+                                                final_source = "initial"
+                                                failure_reason = re_evaluation.reason
+                                        except Exception as exc:
+                                            response_text = initial_answer
+                                            final_source = "initial"
+                                            failure_reason = f"{type(exc).__name__}: {exc}"
+                                except Exception as exc:
+                                    corrected_text = None
                                     response_text = initial_answer
                                     final_source = "initial"
-                                    failure_reason = re_evaluation.reason
-                            except Exception as exc:
-                                response_text = initial_answer
-                                final_source = "initial"
-                                failure_reason = f"{type(exc).__name__}: {exc}"
-                        except Exception as exc:
-                            corrected_text = None
-                            response_text = initial_answer
-                            final_source = "initial"
-                            failure_reason = f"{type(exc).__name__}: {exc}"
+                                    failure_reason = f"{type(exc).__name__}: {exc}"
                 except Exception as exc:
                     final_source = "initial"
                     failure_reason = f"{type(exc).__name__}: {exc}"
 
-                evaluation_status = (
-                    "ok"
-                    if initial_evaluation is not None
-                    and initial_evaluation.status == "ok"
-                    else "ng"
-                    if initial_evaluation is not None
-                    and initial_evaluation.status == "ng"
-                    else "evaluation_unusable"
-                    if initial_evaluation is not None
-                    else "evaluation_unusable"
-                )
-                if initial_evaluation is not None and initial_evaluation.status == "evaluation_unusable":
+                if skipped_initial_evaluation:
+                    evaluation_status = "evaluation_skipped_budget"
+                elif initial_evaluation is not None and initial_evaluation.status == "ok":
+                    evaluation_status = "ok"
+                elif initial_evaluation is not None and initial_evaluation.status == "ng":
+                    evaluation_status = "ng"
+                else:
                     evaluation_status = "evaluation_unusable"
                 elapsed_ms = max(
                     0,
