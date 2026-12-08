@@ -2,7 +2,9 @@
 
 import io
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -146,6 +148,131 @@ class ConversationTests(unittest.TestCase):
         )
         self.assertIn("今回のStimulus", prompt)
         self.assertIn("今回の入力への返答だけを出力してください", prompt)
+
+    def test_conversation_prompt_v1_dispatch_preserves_existing_prompt(self):
+        stimulus = Stimulus(100, "今回の入力", "2026-01-01T00:00:00Z")
+        with patch.object(AgentResponder, "CONVERSATION_PROMPT_VERSION", "v1"):
+            self.assertEqual(
+                AgentResponder._conversation_prompt(stimulus, ()),
+                AgentResponder._conversation_prompt_v1(stimulus, ()),
+            )
+
+    def test_conversation_prompt_v2_short_reaction_and_token_budget(self):
+        short_inputs = ("ありがとう", "了解です")
+        for value in short_inputs:
+            with self.subTest(value=value):
+                self.assertTrue(AgentResponder._is_short_reaction(value))
+
+        self.assertFalse(
+            AgentResponder._is_short_reaction("ありがとう。馬の寿命は？")
+        )
+        self.assertFalse(
+            AgentResponder._is_short_reaction("トマトと豆腐の炒め物の作り方を教えて")
+        )
+
+        stimulus = Stimulus(100, "ありがとう", "2026-01-01T00:00:00Z")
+        with patch.object(AgentResponder, "CONVERSATION_PROMPT_VERSION", "v2"):
+            prompt = AgentResponder._conversation_prompt(stimulus, ())
+        self.assertIn(
+            "今回の入力は感謝・相づち・挨拶などの短い反応です。",
+            prompt,
+        )
+        self.assertIn("同じConversationの完了済み履歴（古い順）:", prompt)
+        self.assertIn("今回のStimulus:", prompt)
+        self.assertLessEqual(AgentResponder._estimate_tokens(prompt), 1200)
+
+        for value in (
+            "ありがとう。馬の寿命は？",
+            "トマトと豆腐の炒め物の作り方を教えて",
+        ):
+            with self.subTest(value=value):
+                normal_stimulus = Stimulus(101, value, "2026-01-01T00:00:00Z")
+                normal_prompt = AgentResponder._conversation_prompt_v2(
+                    normal_stimulus, ()
+                )
+                self.assertNotIn(
+                    "今回の入力は感謝・相づち・挨拶などの短い反応です。",
+                    normal_prompt,
+                )
+
+    def test_conversation_prompt_setting_selects_v2_and_invalid_falls_back_to_v1(self):
+        script = (
+            "import sys; sys.path.insert(0, 'src'); "
+            "from agent_responder import AgentResponder; "
+            "print(AgentResponder.MODE_PROMPT_IDS['conversation'])"
+        )
+        for value, expected in (
+            ("v1", "PROMPT_CONVERSATION_V1"),
+            ("v2", "PROMPT_CONVERSATION_V2"),
+            ("invalid", "PROMPT_CONVERSATION_V1"),
+        ):
+            with self.subTest(value=value):
+                env = os.environ.copy()
+                env["TOTO2_CONVERSATION_PROMPT"] = value
+                result = subprocess.run(
+                    [sys.executable, "-c", script],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(result.stdout.strip(), expected)
+
+    def test_mode_comparison_applies_common_ollama_options_to_all_three_calls(self):
+        calls = []
+
+        def fake_urlopen(request, timeout):
+            payload = json.loads(request.data.decode("utf-8"))
+            calls.append(payload)
+            if "意図・背景" in payload["prompt"]:
+                return self.response("意図: 比較条件を固定。\n検索語: なし", eval_count=10)
+            if "回答用の整理要点" in payload["prompt"]:
+                return self.response("熟考側の回答です。", eval_count=15)
+            return self.response("会話側の回答です。", eval_count=15)
+
+        with (
+            patch("agent_responder.OLLAMA_TEMPERATURE", 0.25),
+            patch("agent_responder.OLLAMA_SEED", 12345),
+            patch("agent_responder.urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            comparison = self.controller.run_mode_comparison("同じ条件で比較する")
+
+        self.assertEqual(comparison.status, "completed")
+        self.assertEqual(len(calls), 3)
+        expected = {
+            "num_ctx": self.controller.agent_responder.context_length,
+            "temperature": 0.25,
+            "seed": 12345,
+        }
+        self.assertEqual(calls[0]["options"], expected)
+        self.assertEqual(
+            calls[1]["options"],
+            {**expected, "num_predict": AgentResponder.ANALYSIS_MAX_OUTPUT_TOKENS},
+        )
+        self.assertEqual(calls[2]["options"], expected)
+
+    def test_unset_sampling_settings_are_omitted_from_conversation_options(self):
+        captured = []
+
+        def fake_urlopen(request, timeout):
+            captured.append(json.loads(request.data.decode("utf-8")))
+            return self.response("通常の会話回答です。")
+
+        with (
+            patch("agent_responder.OLLAMA_TEMPERATURE", None),
+            patch("agent_responder.OLLAMA_SEED", None),
+            patch("agent_responder.urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            result = self.controller.run_conversation_turn(
+                "オプション未設定の確認", "conversation"
+            )
+
+        self.assertTrue(result.success, result.error_info)
+        self.assertEqual(
+            captured[0]["options"],
+            {"num_ctx": self.controller.agent_responder.context_length},
+        )
 
     def test_conversation_mode_uses_one_call_p000_and_survives_restart(self):
         calls = []

@@ -80,6 +80,29 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        if path == "/api/conversation-evaluation-logs":
+            try:
+                body = self.controller.evaluation_logger.read_all()
+            except FileNotFoundError:
+                self._send_error(404, "Evaluation logs not found")
+                return
+            except OSError:
+                self._send_error(500, "Evaluation log download failed")
+                return
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                "application/x-ndjson; charset=utf-8",
+            )
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="conversation-evaluation-logs.jsonl"',
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/":
             body = (WEB_ROOT / "index.html").read_bytes()
             self.send_response(200)
@@ -190,11 +213,15 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
         content = payload.get("content")
         ai_mode_id = payload.get("ai_mode_id")
         conversation_id = payload.get("conversation_id")
+        evaluation_enabled = payload.get("evaluation_enabled", False)
         if not isinstance(content, str):
             self._send_error(400, "content must be a string")
             return
         if path == "/api/turn" and not isinstance(ai_mode_id, str):
             self._send_error(400, "ai_mode_id must be a string")
+            return
+        if path == "/api/turn" and not isinstance(evaluation_enabled, bool):
+            self._send_error(400, "evaluation_enabled must be a boolean")
             return
         if conversation_id is not None and not isinstance(conversation_id, str):
             self._send_error(400, "conversation_id must be a string or null")
@@ -223,6 +250,7 @@ class WebWorkbenchHandler(BaseHTTPRequestHandler):
                 content,
                 ai_mode_id,
                 conversation_id,
+                evaluation_enabled,
             )
         except ValueError as exc:
             self._send_error(400, str(exc))

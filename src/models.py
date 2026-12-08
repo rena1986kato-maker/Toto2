@@ -48,6 +48,46 @@ class AgentResponse:
     agent: Agent
     text: str
     search: SearchMetadata | None = None
+    evaluation: "ConversationEvaluationOutcome | None" = None
+
+
+@dataclass(frozen=True)
+class EvaluationIssue:
+    item: str
+    location: str
+    reason: str
+    problem: str
+
+
+@dataclass(frozen=True)
+class CorrectionInstruction:
+    change: str
+    preserve: str
+
+
+@dataclass(frozen=True)
+class EvaluationResult:
+    status: str
+    issues: tuple[EvaluationIssue, ...] = ()
+    instructions: tuple[CorrectionInstruction, ...] = ()
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ConversationEvaluationOutcome:
+    evaluation_enabled: bool
+    evaluation_status: str
+    initial_answer: str | None = None
+    initial_evaluation: EvaluationResult | None = None
+    initial_evaluation_raw: str | None = None
+    correction_performed: bool = False
+    corrected_text: str | None = None
+    re_evaluation: EvaluationResult | None = None
+    re_evaluation_raw: str | None = None
+    final_source: str = "initial"
+    llm_call_count: int = 1
+    elapsed_ms: int = 0
+    failure_reason: str | None = None
 
 
 @dataclass(frozen=True)

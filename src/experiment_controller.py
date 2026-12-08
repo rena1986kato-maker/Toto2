@@ -2,12 +2,15 @@
 
 import queue
 import threading
+import logging
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_manager import AgentManager
 from agent_responder import AgentResponder
+from conversation_evaluation_logger import ConversationEvaluationLogger
 from conversation_manager import ConversationManager
 from models import (
     AgentResponse,
@@ -39,6 +42,9 @@ class ExperimentController:
         self.agent_manager = AgentManager(self.database_path, self.store)
         self.agent_responder = AgentResponder()
         self.conversation_manager = ConversationManager(self.database_path, self.store)
+        self.evaluation_logger = ConversationEvaluationLogger(
+            self.project_root / "logs" / "conversation_evaluation"
+        )
         self.display_queue: queue.Queue = queue.Queue()
         self.observer = Observer(self.store, self.display_queue)
         self._prepared = False
@@ -147,16 +153,129 @@ class ExperimentController:
         finally:
             self._run_lock.release()
 
+    def _evaluation_history_json(
+        self,
+        history: tuple,
+    ) -> list[dict[str, object]]:
+        return [
+            {
+                "stimulus": turn.stimulus.content,
+                "response": turn.response_text,
+            }
+            for turn in history
+        ]
+
+    @staticmethod
+    def _evaluation_result_json(evaluation) -> dict[str, object] | None:
+        if evaluation is None:
+            return None
+        return {
+            "status": evaluation.status,
+            "reason": evaluation.reason,
+            "issues": [
+                {
+                    "evaluation_item": issue.item,
+                    "location": issue.location,
+                    "reason": issue.reason,
+                    "problem": issue.problem,
+                }
+                for issue in evaluation.issues
+            ],
+            "instructions": [
+                {
+                    "change": instruction.change,
+                    "preserve": instruction.preserve,
+                }
+                for instruction in evaluation.instructions
+            ],
+        }
+
+    def _append_evaluation_log(
+        self,
+        *,
+        conversation_id: str,
+        turn_id: int,
+        prompt_version: str,
+        stimulus: Stimulus,
+        history: tuple,
+        initial_answer: str | None,
+        evaluation_enabled: bool,
+        evaluation_outcome,
+        final_answer: str | None,
+        elapsed_ms: int,
+        call_count: int,
+        failure_reason: str | None,
+    ) -> None:
+        if evaluation_outcome is None:
+            evaluation_status = "not_run" if not evaluation_enabled else "evaluation_unusable"
+            initial_evaluation = None
+            initial_evaluation_raw = None
+            correction_performed = False
+            corrected_text = None
+            re_evaluation = None
+            re_evaluation_raw = None
+            final_source = "initial_generation_failed"
+        else:
+            evaluation_status = evaluation_outcome.evaluation_status
+            initial_evaluation = evaluation_outcome.initial_evaluation
+            initial_evaluation_raw = evaluation_outcome.initial_evaluation_raw
+            correction_performed = evaluation_outcome.correction_performed
+            corrected_text = evaluation_outcome.corrected_text
+            re_evaluation = evaluation_outcome.re_evaluation
+            re_evaluation_raw = evaluation_outcome.re_evaluation_raw
+            final_source = evaluation_outcome.final_source
+        record = {
+            "conversation_id": conversation_id,
+            "turn_id": turn_id,
+            "prompt_version": prompt_version,
+            "model": self.agent_responder.model,
+            "ai_mode": "conversation",
+            "evaluation_enabled": evaluation_enabled,
+            "stimulus": stimulus.content,
+            "evaluated_history": self._evaluation_history_json(history),
+            "initial_answer": initial_answer,
+            "initial_evaluation": {
+                "raw": initial_evaluation_raw,
+                "parsed": self._evaluation_result_json(initial_evaluation),
+            }
+            if evaluation_enabled
+            else None,
+            "correction_performed": correction_performed,
+            "corrected_answer": corrected_text,
+            "re_evaluation": {
+                "raw": re_evaluation_raw,
+                "parsed": self._evaluation_result_json(re_evaluation),
+            }
+            if evaluation_enabled
+            else None,
+            "final_answer": final_answer,
+            "final_source": final_source,
+            "evaluation_status": evaluation_status,
+            "llm_call_count": call_count,
+            "elapsed_ms": elapsed_ms,
+            "failure_reason": failure_reason,
+        }
+        try:
+            self.evaluation_logger.append(record)
+        except OSError as exc:
+            logging.getLogger("toto2.experiment_controller").error(
+                "Conversation evaluation log write failed: %s",
+                exc,
+            )
+
     def run_conversation_turn(
         self,
         content: str,
         ai_mode_id: str,
         conversation_id: str | None = None,
+        evaluation_enabled: bool = False,
     ) -> ExecutionResult:
         if not self._prepared:
             raise RuntimeError("Experiment preparation has not succeeded")
         if ai_mode_id not in AgentResponder.MODES:
             raise ValueError(f"Unknown AI mode: {ai_mode_id}")
+        if ai_mode_id == "conversation" and not isinstance(evaluation_enabled, bool):
+            raise ValueError("evaluation_enabled must be a boolean")
         if not content.strip():
             raise ValueError("Stimulus must not be empty or whitespace-only")
         if not self._run_lock.acquire(blocking=False):
@@ -171,6 +290,8 @@ class ExperimentController:
         current_conversation_id = conversation_id
         turn_id = None
         truncated_turns = 0
+        selected_history: tuple = ()
+        evaluation_started = time.monotonic()
         stage = "Conversation"
         try:
             if current_conversation_id is None:
@@ -235,6 +356,7 @@ class ExperimentController:
                 conversation_id=current_conversation_id,
                 turn_id=turn_id,
             )
+            evaluation_started = time.monotonic()
             agent_response, _ = self.agent_responder.respond_for_mode(
                 stimulus,
                 agents[0],
@@ -242,6 +364,7 @@ class ExperimentController:
                 selected_history,
                 ai_mode_id,
                 truncated_turns,
+                evaluation_enabled if ai_mode_id == "conversation" else False,
             )
             self.store.complete_conversation_turn(
                 turn_id,
@@ -249,6 +372,44 @@ class ExperimentController:
                 agent_response.text,
                 _utc_now(),
             )
+            if ai_mode_id == "conversation":
+                evaluation_outcome = agent_response.evaluation
+                elapsed_ms = (
+                    evaluation_outcome.elapsed_ms
+                    if evaluation_outcome is not None
+                    else max(
+                        0,
+                        round((time.monotonic() - evaluation_started) * 1000),
+                    )
+                )
+                call_count = (
+                    evaluation_outcome.llm_call_count
+                    if evaluation_outcome is not None
+                    else 1
+                )
+                initial_answer = (
+                    evaluation_outcome.initial_answer
+                    if evaluation_outcome is not None
+                    else agent_response.text
+                )
+                self._append_evaluation_log(
+                    conversation_id=current_conversation_id,
+                    turn_id=turn_id,
+                    prompt_version=AgentResponder.MODE_PROMPT_IDS["conversation"],
+                    stimulus=stimulus,
+                    history=selected_history,
+                    initial_answer=initial_answer,
+                    evaluation_enabled=evaluation_enabled,
+                    evaluation_outcome=evaluation_outcome,
+                    final_answer=agent_response.text,
+                    elapsed_ms=elapsed_ms,
+                    call_count=call_count,
+                    failure_reason=(
+                        evaluation_outcome.failure_reason
+                        if evaluation_outcome is not None
+                        else None
+                    ),
+                )
             result = ExecutionResult(
                 run_id,
                 True,
@@ -282,6 +443,25 @@ class ExperimentController:
                         f"; failed to persist turn failure: "
                         f"{type(persistence_error).__name__}: {persistence_error}"
                     )
+            if ai_mode_id == "conversation" and turn_id is not None:
+                elapsed_ms = max(
+                    0,
+                    round((time.monotonic() - evaluation_started) * 1000),
+                )
+                self._append_evaluation_log(
+                    conversation_id=current_conversation_id,
+                    turn_id=turn_id,
+                    prompt_version=AgentResponder.MODE_PROMPT_IDS["conversation"],
+                    stimulus=stimulus,
+                    history=selected_history,
+                    initial_answer=None,
+                    evaluation_enabled=evaluation_enabled,
+                    evaluation_outcome=None,
+                    final_answer=None,
+                    elapsed_ms=elapsed_ms,
+                    call_count=1,
+                    failure_reason=message,
+                )
             self._notify(
                 run_id,
                 "失敗",
