@@ -17,3 +17,6 @@ experiments/toto2.sqlite3*
 
 # SQLite data confirmation logs
 logs/sqlite/
+
+# Conversation evaluation logs
+logs/conversation_evaluation/
